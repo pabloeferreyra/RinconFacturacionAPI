@@ -71,10 +71,20 @@ completo a pgx, que admite varias sentencias en el mismo comando sin que el
 runner las separe por `;`. Las operaciones que necesiten una transacción
 atómica deben declararla explícitamente. Operaciones que PostgreSQL no permite
 dentro de una transacción requieren una migración separada y un procedimiento
-de despliegue apropiado. El runner espera hasta 30 segundos por el bloqueo y
-cada ejecución SQL de migración tiene un límite de 30 segundos. Ante `Ctrl+C` o
-`SIGTERM`, detiene el trabajo en un límite seguro de migración; la sentencia o
-migración activa puede terminar antes de salir o alcanzar ese límite.
+de despliegue apropiado. En la sesión dedicada, PostgreSQL limita cada espera
+de bloqueo a 10 segundos (`lock_timeout`), tanto al inicializar el driver como
+al ejecutar migraciones; también aplica a otros bloqueos solicitados por el
+SQL. El timeout interno de `golang-migrate` es de 30 segundos y no cancela la
+consulta por sí mismo. Cada ejecución SQL de migración tiene un límite de 30
+segundos. Ante `Ctrl+C` o `SIGTERM`, la espera activa del bloqueo no se cancela
+inmediatamente: puede durar hasta el timeout de PostgreSQL. Las migraciones
+se detienen en un límite seguro; la ejecución activa puede terminar antes de
+salir o alcanzar su límite. Fallas de red pueden retrasar estos límites.
+
+Para probar el bloqueo con PostgreSQL real, configurá
+`MIGRATIONS_TEST_DATABASE_URL` con una base de prueba y ejecutá
+`go test -count=1 ./internal/dbmigrate -run TestPostgresAdvisoryLock`. La prueba
+crea y elimina un esquema aislado y requiere permisos para hacerlo.
 
 ### Consultar versión y resolver fallas
 

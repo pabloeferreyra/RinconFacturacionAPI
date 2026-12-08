@@ -15,13 +15,15 @@ import (
 	"github.com/golang-migrate/migrate/v4/source"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
 const (
-	connectionTimeout = 10 * time.Second
-	lockTimeout       = 30 * time.Second
-	statementTimeout  = 30 * time.Second
+	connectionTimeout  = 10 * time.Second
+	lockTimeout        = 10 * time.Second
+	migrateLockTimeout = 30 * time.Second
+	statementTimeout   = 30 * time.Second
 )
 
 func New(fsys fs.FS, databaseDriver migratedb.Driver) (*migrate.Migrate, error) {
@@ -35,7 +37,7 @@ func New(fsys fs.FS, databaseDriver migratedb.Driver) (*migrate.Migrate, error) 
 		_ = migrationSource.Close()
 		return nil, errors.New("could not initialize migration runner")
 	}
-	migrator.LockTimeout = lockTimeout
+	migrator.LockTimeout = migrateLockTimeout
 	return migrator, nil
 }
 
@@ -52,8 +54,13 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 		return errors.New("invalid PostgreSQL configuration")
 	}
 	connConfig.RuntimeParams["statement_timeout"] = statementTimeout.String()
+	connConfig.RuntimeParams["lock_timeout"] = lockTimeout.String()
 
-	db := stdlib.OpenDB(*connConfig)
+	var connection *pgx.Conn
+	db := stdlib.OpenDB(*connConfig, stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
+		connection = conn
+		return nil
+	}))
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	defer func() {
@@ -79,6 +86,19 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 		StatementTimeout: statementTimeout,
 	})
 	if err != nil {
+		// WithInstance does not close its reserved connection on initialization failure.
+		closeCtx, cancel := context.WithTimeout(context.Background(), connectionTimeout)
+		closeErr := connection.Close(closeCtx)
+		cancel()
+		if closeErr != nil {
+			return errors.Join(errors.New("could not initialize PostgreSQL migration driver"), errors.New("could not close migration database connection"))
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if isAdvisoryLockTimeout(err) {
+			return errors.New("timed out waiting for the PostgreSQL migration lock")
+		}
 		return errors.New("could not initialize PostgreSQL migration driver")
 	}
 
@@ -136,7 +156,7 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 		if errors.As(err, &dirtyErr) {
 			return fmt.Errorf("database schema is dirty at version %d; manual recovery is required", dirtyErr.Version)
 		}
-		if errors.Is(err, migrate.ErrLockTimeout) {
+		if errors.Is(err, migrate.ErrLockTimeout) || isAdvisoryLockTimeout(err) {
 			return errors.New("timed out waiting for the PostgreSQL migration lock")
 		}
 		return errors.New("migration failed; the database may be dirty and requires inspection")
@@ -144,6 +164,15 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 
 	logger.Info("database migrations completed")
 	return nil
+}
+
+func isAdvisoryLockTimeout(err error) bool {
+	var driverErr *migratedb.Error
+	if !errors.As(err, &driverErr) || driverErr.Err != "try lock failed" {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(driverErr.OrigErr, &pgErr) && pgErr.Code == "55P03"
 }
 
 func hasMigrations(fsys fs.FS) (bool, error) {

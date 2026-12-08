@@ -14,6 +14,7 @@ import (
 
 	"github.com/golang-migrate/migrate/v4"
 	migratedb "github.com/golang-migrate/migrate/v4/database"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/migrations"
 )
 
@@ -88,6 +89,25 @@ func TestNewRejectsMissingMigrationDirectory(t *testing.T) {
 	_, err := New(fstest.MapFS{}, &fakeDatabase{version: migratedb.NilVersion})
 	if err == nil {
 		t.Fatal("New() error = nil, want missing migration directory error")
+	}
+}
+
+func TestAdvisoryLockTimeoutError(t *testing.T) {
+	tests := []struct {
+		err  error
+		want bool
+	}{
+		{&migratedb.Error{Err: "try lock failed", OrigErr: &pgconn.PgError{Code: "55P03"}}, true},
+		{&migratedb.Error{Err: "migration failed", OrigErr: &pgconn.PgError{Code: "55P03"}}, false},
+		{&migratedb.Error{Err: "try lock failed", OrigErr: &pgconn.PgError{Code: "57014"}}, false},
+	}
+	for _, tt := range tests {
+		if got := isAdvisoryLockTimeout(tt.err); got != tt.want {
+			t.Errorf("isAdvisoryLockTimeout() = %v, want %v", got, tt.want)
+		}
+	}
+	if lockTimeout >= statementTimeout || lockTimeout >= migrateLockTimeout {
+		t.Fatal("PostgreSQL lock_timeout must expire before the statement and migrator timeouts")
 	}
 }
 
