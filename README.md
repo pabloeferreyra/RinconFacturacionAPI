@@ -1,16 +1,17 @@
 # RinconFacturacionAPI
 
-API de facturación electrónica en construcción. La arquitectura está descrita
-en [ARQUITECTURA-ETAPA-1.md](ARQUITECTURA-ETAPA-1.md).
+API de facturación electrónica en construcción.
 
 ## Ejecución local
 
 Se necesita Go 1.25 o posterior y una instancia PostgreSQL accesible. Configurá
 las siguientes variables de entorno:
 
-- `DATABASE_URL`: URL PostgreSQL con host y nombre de base; es obligatoria.
+- `DATABASE_URL`: URL `postgres` o `postgresql` con host y nombre de base; es
+  obligatoria. Si incluye puerto, debe estar entre 1 y 65535.
 - `HTTP_ADDR`: dirección de escucha `host:puerto`; por defecto `:8080`.
-- `LOG_LEVEL`: `DEBUG`, `INFO`, `WARN` o `ERROR`; por defecto `INFO`.
+- `LOG_LEVEL`: `DEBUG`, `INFO`, `WARN` o `ERROR`, sin distinción entre
+  mayúsculas y minúsculas; por defecto `INFO`.
 
 Por ejemplo, en PowerShell, adaptando la URL a la configuración local:
 
