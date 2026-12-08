@@ -29,3 +29,75 @@ Para ejecutar las pruebas:
 ```powershell
 go test ./...
 ```
+
+## Migraciones PostgreSQL
+
+Las migraciones son SQL versionado en `migrations/sql/` y están embebidas en
+`cmd/migrate`. El comando usa la misma variable `DATABASE_URL` que la API, no
+acepta credenciales por argumentos y utiliza una conexión PostgreSQL dedicada.
+El driver de `golang-migrate` coordina ejecuciones concurrentes con un bloqueo
+asesor de PostgreSQL.
+
+Ejecutá las migraciones locales explícitamente:
+
+```powershell
+$env:DATABASE_URL = 'postgres://localhost:5432/facturacion'
+go run ./cmd/migrate
+```
+
+El comando indica cuándo no hay migraciones pendientes. La primera ejecución
+crea `schema_migrations`, tabla técnica de seguimiento; no se crean tablas de
+negocio en esta etapa. Las migraciones no se ejecutan al iniciar la API para
+evitar que cada réplica intente cambiar el esquema durante el arranque y para
+mantener el cambio de esquema como una operación de despliegue controlada.
+
+### Crear una migración
+
+Elegí una versión numérica de seis dígitos superior a las existentes y agregá
+ambos archivos:
+
+```text
+migrations/sql/000001_descripcion.up.sql
+migrations/sql/000001_descripcion.down.sql
+```
+
+Como los SQL se embeben en el ejecutable, recompilá `cmd/migrate` después de
+agregar una migración.
+
+El `.up.sql` aplica el cambio y el `.down.sql` lo revierte cuando esa operación
+sea segura. Si una migración ya se aplicó en algún entorno, no la edites: creá
+una versión nueva. No incluyas secretos ni credenciales. Cada archivo se envía
+completo a pgx, que admite varias sentencias en el mismo comando sin que el
+runner las separe por `;`. Las operaciones que necesiten una transacción
+atómica deben declararla explícitamente. Operaciones que PostgreSQL no permite
+dentro de una transacción requieren una migración separada y un procedimiento
+de despliegue apropiado. El runner espera hasta 30 segundos por el bloqueo y
+cada ejecución SQL de migración tiene un límite de 30 segundos. Ante `Ctrl+C` o
+`SIGTERM`, detiene el trabajo en un límite seguro de migración; la sentencia o
+migración activa puede terminar antes de salir o alcanzar ese límite.
+
+### Consultar versión y resolver fallas
+
+Conectate a la base mediante un cliente PostgreSQL autorizado y consultá:
+
+```sql
+SELECT version, dirty FROM schema_migrations;
+```
+
+`dirty = true` significa que una migración falló o se interrumpió y el esquema
+puede haber quedado parcialmente modificado. El ejecutable detiene las
+siguientes migraciones y no limpia ni fuerza versiones automáticamente. Ante
+ese estado:
+
+1. Detené nuevos despliegues y conservá los logs y backups pertinentes.
+2. Identificá la versión, revisá el SQL y compará el esquema real con el estado
+   esperado por esa migración.
+3. Decidí una reparación o restauración con revisión operativa; verificá su
+   resultado antes de alterar manualmente el registro de versión.
+4. Reanudá las migraciones solo cuando el estado real y el versionado vuelvan a
+   coincidir.
+
+No ejecutes una migración fallida de nuevo ni marques una versión como limpia
+sin determinar qué sentencias llegaron a aplicarse. En producción, este comando
+debe ejecutarse como una única tarea controlada antes del despliegue de la API;
+la configuración de Docker o Dokploy se definirá en una etapa posterior.
