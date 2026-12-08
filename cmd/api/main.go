@@ -27,6 +27,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -47,7 +48,7 @@ func run() error {
 	}
 	errs := make(chan error, 1)
 	go func() { errs <- server.ListenAndServe() }()
-	slog.Info("HTTP server starting", "address", cfg.HTTPAddr)
+	logger.Info("HTTP server starting", "address", cfg.HTTPAddr)
 
 	select {
 	case err := <-errs:

@@ -2,15 +2,18 @@ package config
 
 import (
 	"errors"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 )
 
 type Config struct {
 	HTTPAddr    string
 	DatabaseURL string
+	LogLevel    slog.Level
 }
 
 func Load() (Config, error) {
@@ -32,6 +35,18 @@ func Load() (Config, error) {
 	u, err := url.Parse(cfg.DatabaseURL)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Hostname() == "" || u.Path == "" || u.Path == "/" {
 		return Config{}, errors.New("DATABASE_URL must be a PostgreSQL URL with a host and database")
+	}
+	switch strings.ToUpper(strings.TrimSpace(os.Getenv("LOG_LEVEL"))) {
+	case "", "INFO":
+		cfg.LogLevel = slog.LevelInfo
+	case "DEBUG":
+		cfg.LogLevel = slog.LevelDebug
+	case "WARN":
+		cfg.LogLevel = slog.LevelWarn
+	case "ERROR":
+		cfg.LogLevel = slog.LevelError
+	default:
+		return Config{}, errors.New("LOG_LEVEL must be DEBUG, INFO, WARN, or ERROR")
 	}
 	return cfg, nil
 }
