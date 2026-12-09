@@ -62,30 +62,39 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, shut
 	go func() { errs <- server.Serve(listener) }()
 	logger.Info("HTTP server starting", "address", server.Addr)
 
+	var serveErr error
+	serveReturned := false
 	select {
-	case err := <-errs:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("HTTP server: %w", err)
+	case serveErr = <-errs:
+		serveReturned = true
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			logger.Info("HTTP server stopped")
+			return nil
 		}
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			closeErr := server.Close()
-			if closeErr != nil {
-				closeErr = fmt.Errorf("force close HTTP server: %w", closeErr)
-			}
-			serveErr := <-errs
-			if errors.Is(serveErr, http.ErrServerClosed) {
-				serveErr = nil
-			} else if serveErr != nil {
-				serveErr = fmt.Errorf("HTTP server: %w", serveErr)
-			}
-			return errors.Join(fmt.Errorf("graceful HTTP shutdown: %w", err), closeErr, serveErr)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	shutdownErr := server.Shutdown(shutdownCtx)
+	var closeErr error
+	if shutdownErr != nil {
+		closeErr = server.Close()
+		if closeErr != nil {
+			closeErr = fmt.Errorf("force close HTTP server: %w", closeErr)
 		}
-		if err := <-errs; !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("HTTP server: %w", err)
-		}
+		shutdownErr = fmt.Errorf("graceful HTTP shutdown: %w", shutdownErr)
+	}
+	if !serveReturned {
+		serveErr = <-errs
+	}
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	} else if serveErr != nil {
+		serveErr = fmt.Errorf("HTTP server: %w", serveErr)
+	}
+	if err := errors.Join(shutdownErr, closeErr, serveErr); err != nil {
+		return err
 	}
 	logger.Info("HTTP server stopped")
 	return nil
