@@ -26,22 +26,48 @@ const (
 	statementTimeout   = 30 * time.Second
 )
 
+var (
+	ErrMigrationSourceInit = errors.New("could not initialize embedded migrations")
+	ErrMigrationFailed     = errors.New("migration failed; the database may be dirty and requires inspection")
+	ErrLockTimeout         = errors.New("timed out waiting for the PostgreSQL migration lock")
+	ErrCloseSource         = errors.New("could not close migration source")
+	ErrCloseDatabase       = errors.New("could not close migration database driver or pool")
+	ErrClosePool           = errors.New("could not close migration database pool")
+	ErrCloseConnection     = errors.New("could not close migration database connection")
+)
+
+type dirtyMigrationError struct {
+	cause migrate.ErrDirty
+}
+
+func (e dirtyMigrationError) Error() string {
+	return fmt.Sprintf("database schema is dirty at version %d; manual recovery is required", e.cause.Version)
+}
+
+func (e dirtyMigrationError) Unwrap() error { return e.cause }
+
+func closeError(err, category error) error {
+	if err != nil {
+		return category
+	}
+	return nil
+}
+
 func New(fsys fs.FS, databaseDriver migratedb.Driver) (*migrate.Migrate, error) {
 	migrationSource, err := iofs.New(fsys, "sql")
 	if err != nil {
-		return nil, errors.New("could not initialize embedded migrations")
+		return nil, ErrMigrationSourceInit
 	}
 
 	migrator, err := migrate.NewWithInstance("embedded", migrationSource, "pgx5", databaseDriver)
 	if err != nil {
-		_ = migrationSource.Close()
-		return nil, errors.New("could not initialize migration runner")
+		return nil, errors.Join(errors.New("could not initialize migration runner"), closeError(migrationSource.Close(), ErrCloseSource))
 	}
 	migrator.LockTimeout = migrateLockTimeout
 	return migrator, nil
 }
 
-func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logger) (result error) {
+func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -63,23 +89,19 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 	}))
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	defer func() {
-		if err := db.Close(); err != nil && result == nil {
-			result = errors.New("could not close migration database connection")
-		}
-	}()
 
 	pingCtx, cancel := context.WithTimeout(ctx, connectionTimeout)
 	err = db.PingContext(pingCtx)
 	cancel()
 	if err != nil {
+		pingErr := errors.New("could not connect to PostgreSQL for migrations")
 		if ctx.Err() != nil {
-			return ctx.Err()
+			pingErr = ctx.Err()
 		}
-		return errors.New("could not connect to PostgreSQL for migrations")
+		return errors.Join(pingErr, closeError(db.Close(), ErrClosePool))
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return errors.Join(err, closeError(db.Close(), ErrClosePool))
 	}
 
 	databaseDriver, err := migratepgx.WithInstance(db, &migratepgx.Config{
@@ -90,50 +112,50 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 		closeCtx, cancel := context.WithTimeout(context.Background(), connectionTimeout)
 		closeErr := connection.Close(closeCtx)
 		cancel()
-		if closeErr != nil {
-			return errors.Join(errors.New("could not initialize PostgreSQL migration driver"), errors.New("could not close migration database connection"))
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+		initErr := errors.New("could not initialize PostgreSQL migration driver")
 		if isAdvisoryLockTimeout(err) {
-			return errors.New("timed out waiting for the PostgreSQL migration lock")
+			initErr = ErrLockTimeout
 		}
-		return errors.New("could not initialize PostgreSQL migration driver")
+		return errors.Join(ctx.Err(), initErr, closeError(closeErr, ErrCloseConnection), closeError(db.Close(), ErrClosePool))
 	}
 
+	return runMigrations(ctx, fsys, databaseDriver, logger)
+}
+
+func runMigrations(ctx context.Context, fsys fs.FS, databaseDriver migratedb.Driver, logger *slog.Logger) error {
 	migrator, err := New(fsys, databaseDriver)
 	if err != nil {
-		_ = databaseDriver.Close()
+		return errors.Join(err, closeError(databaseDriver.Close(), ErrCloseDatabase))
+	}
+	message, runErr := applyMigrations(ctx, fsys, migrator)
+	sourceErr, databaseErr := migrator.Close()
+	if err := errors.Join(runErr, closeError(sourceErr, ErrCloseSource), closeError(databaseErr, ErrCloseDatabase)); err != nil {
 		return err
 	}
-	defer func() {
-		sourceErr, databaseErr := migrator.Close()
-		if (sourceErr != nil || databaseErr != nil) && result == nil {
-			result = errors.New("could not close migration resources")
-		}
-	}()
+	logger.Info(message)
+	return nil
+}
 
+func applyMigrations(ctx context.Context, fsys fs.FS, migrator *migrate.Migrate) (string, error) {
 	hasMigrations, err := hasMigrations(fsys)
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, _, versionErr := migrator.Version()
 	if versionErr != nil && !errors.Is(versionErr, migrate.ErrNilVersion) {
-		return errors.New("could not read the database migration version")
+		return "", errors.New("could not read the database migration version")
 	}
 	if !hasMigrations {
 		if !errors.Is(versionErr, migrate.ErrNilVersion) {
-			return errors.New("migration files are missing for a database with an applied version")
+			return "", errors.New("migration files are missing for a database with an applied version")
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
-		logger.Info("no pending database migrations")
-		return nil
+		return "no pending database migrations", nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 
 	stop := context.AfterFunc(ctx, func() {
@@ -144,26 +166,26 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 	})
 	err = migrator.Up()
 	stop()
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err == migrate.ErrNoChange {
+		return "no pending database migrations", ctx.Err()
 	}
-	if errors.Is(err, migrate.ErrNoChange) {
-		logger.Info("no pending database migrations")
-		return nil
-	}
+	var migrationErr error
 	if err != nil {
 		var dirtyErr migrate.ErrDirty
 		if errors.As(err, &dirtyErr) {
-			return fmt.Errorf("database schema is dirty at version %d; manual recovery is required", dirtyErr.Version)
+			migrationErr = dirtyMigrationError{cause: dirtyErr}
+			if err != dirtyErr {
+				migrationErr = errors.Join(migrationErr, ErrMigrationFailed)
+			}
+		} else if errors.Is(err, migrate.ErrLockTimeout) {
+			migrationErr = errors.Join(ErrLockTimeout, migrate.ErrLockTimeout)
+		} else if isAdvisoryLockTimeout(err) {
+			migrationErr = ErrLockTimeout
+		} else {
+			migrationErr = ErrMigrationFailed
 		}
-		if errors.Is(err, migrate.ErrLockTimeout) || isAdvisoryLockTimeout(err) {
-			return errors.New("timed out waiting for the PostgreSQL migration lock")
-		}
-		return errors.New("migration failed; the database may be dirty and requires inspection")
 	}
-
-	logger.Info("database migrations completed")
-	return nil
+	return "database migrations completed", errors.Join(ctx.Err(), migrationErr)
 }
 
 func isAdvisoryLockTimeout(err error) bool {
@@ -191,11 +213,11 @@ func hasMigrations(fsys fs.FS) (bool, error) {
 		}
 		migration, err := source.DefaultParse(entry.Name())
 		if err != nil {
-			return false, fmt.Errorf("invalid SQL migration filename %q", entry.Name())
+			return false, errors.New("invalid SQL migration filename")
 		}
 		versionPrefix, _, found := strings.Cut(entry.Name(), "_")
 		if !found || len(versionPrefix) != 6 || migration.Identifier == "" {
-			return false, fmt.Errorf("invalid SQL migration filename %q", entry.Name())
+			return false, errors.New("invalid SQL migration filename")
 		}
 		pair := versions[migration.Version]
 		if pair.identifier != "" && pair.identifier != migration.Identifier {

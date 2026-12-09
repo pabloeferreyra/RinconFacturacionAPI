@@ -1,6 +1,7 @@
 package dbmigrate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -19,23 +20,37 @@ import (
 )
 
 type fakeDatabase struct {
-	mu       sync.Mutex
-	locked   bool
-	version  int
-	dirty    bool
-	started  chan struct{}
-	release  chan struct{}
-	runOnce  sync.Once
-	runError error
+	mu          sync.Mutex
+	locked      bool
+	version     int
+	dirty       bool
+	started     chan struct{}
+	release     chan struct{}
+	runOnce     sync.Once
+	runError    error
+	lockError   error
+	unlockError error
+	closeError  error
+	closePool   func() error
+	closeCalls  int
 }
 
 func (d *fakeDatabase) Open(string) (migratedb.Driver, error) { return d, nil }
-func (d *fakeDatabase) Close() error                          { return nil }
-func (d *fakeDatabase) Drop() error                           { return nil }
+func (d *fakeDatabase) Close() error {
+	d.closeCalls++
+	if d.closePool != nil {
+		return errors.Join(d.closeError, d.closePool())
+	}
+	return d.closeError
+}
+func (d *fakeDatabase) Drop() error { return nil }
 
 func (d *fakeDatabase) Lock() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.lockError != nil {
+		return d.lockError
+	}
 	if d.locked {
 		return migratedb.ErrLocked
 	}
@@ -50,7 +65,7 @@ func (d *fakeDatabase) Unlock() error {
 		return migratedb.ErrNotLocked
 	}
 	d.locked = false
-	return nil
+	return d.unlockError
 }
 
 func (d *fakeDatabase) Run(migration io.Reader) error {
@@ -234,6 +249,201 @@ func TestRunRejectsInvalidConnectionWithoutExposingIt(t *testing.T) {
 	err := Run(context.Background(), secretURL, migrations.Files, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err == nil || strings.Contains(err.Error(), "secret-password") || strings.Contains(err.Error(), secretURL) {
 		t.Fatalf("Run() error should be sanitized: %v", err)
+	}
+}
+
+type closeableMigrations struct {
+	fstest.MapFS
+	closeErr   error
+	closeCalls int
+	logs       *bytes.Buffer
+}
+
+func (f *closeableMigrations) Close() error {
+	f.closeCalls++
+	if strings.Contains(f.logs.String(), "database migrations completed") {
+		return errors.New("success logged before closing migration source")
+	}
+	return f.closeErr
+}
+
+func TestRunMigrationsClosesBeforeLogging(t *testing.T) {
+	const secret = "postgres://user:secret-password@localhost/db"
+	tests := []struct {
+		name       string
+		runErr     error
+		sourceErr  error
+		driverErr  error
+		poolErr    error
+		dirty      bool
+		noChange   bool
+		missingDir bool
+		wantErrs   []error
+		wantDirty  bool
+	}{
+		{name: "success"},
+		{name: "no pending migrations", noChange: true},
+		{name: "source close fails", sourceErr: errors.New(secret), wantErrs: []error{ErrCloseSource}},
+		{name: "no pending migrations and close failure", noChange: true, sourceErr: errors.New(secret), wantErrs: []error{ErrCloseSource}},
+		{name: "driver close fails", driverErr: errors.New(secret), wantErrs: []error{ErrCloseDatabase}},
+		{name: "pool close fails", poolErr: errors.New(secret), wantErrs: []error{ErrCloseDatabase}},
+		{name: "migration fails", runErr: errors.New(secret), wantErrs: []error{ErrMigrationFailed}},
+		{name: "migration and driver close fail", runErr: errors.New(secret), driverErr: errors.New(secret), wantErrs: []error{ErrMigrationFailed, ErrCloseDatabase}},
+		{name: "source and driver close fail", sourceErr: errors.New(secret), driverErr: errors.New(secret), wantErrs: []error{ErrCloseSource, ErrCloseDatabase}},
+		{name: "initialization and driver close fail", missingDir: true, driverErr: errors.New(secret), wantErrs: []error{ErrMigrationSourceInit, ErrCloseDatabase}},
+		{name: "dirty version and close failure", dirty: true, driverErr: errors.New(secret), wantErrs: []error{ErrCloseDatabase}, wantDirty: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			fsys := &closeableMigrations{
+				MapFS: fstest.MapFS{
+					"sql/000001_test.up.sql":   &fstest.MapFile{Data: []byte("SELECT 1;")},
+					"sql/000001_test.down.sql": &fstest.MapFile{Data: []byte("SELECT 1;")},
+				},
+				closeErr: tt.sourceErr,
+				logs:     &logs,
+			}
+			if tt.missingDir {
+				fsys.MapFS = fstest.MapFS{}
+			}
+			poolCloses := 0
+			db := &fakeDatabase{
+				version:    migratedb.NilVersion,
+				runError:   tt.runErr,
+				closeError: tt.driverErr,
+				closePool: func() error {
+					poolCloses++
+					return tt.poolErr
+				},
+			}
+			if tt.dirty {
+				db.version = 1
+				db.dirty = true
+			} else if tt.noChange {
+				db.version = 1
+			}
+			err := runMigrations(context.Background(), fsys, db, slog.New(slog.NewTextHandler(&logs, nil)))
+			wantFailure := len(tt.wantErrs) > 0 || tt.wantDirty || tt.missingDir
+			if (err != nil) != wantFailure {
+				t.Fatalf("runMigrations() error = %v, want failure %v", err, wantFailure)
+			}
+			for _, want := range tt.wantErrs {
+				if !errors.Is(err, want) {
+					t.Errorf("error %v does not contain %v", err, want)
+				}
+			}
+			if tt.missingDir && !strings.Contains(err.Error(), "initialize embedded migrations") {
+				t.Errorf("missing initialization error: %v", err)
+			}
+			var dirty migrate.ErrDirty
+			if errors.As(err, &dirty) != tt.wantDirty || (tt.wantDirty && dirty.Version != 1) {
+				t.Errorf("dirty classification = %v, error %v", dirty, err)
+			}
+			if db.closeCalls != 1 || poolCloses != 1 {
+				t.Errorf("driver closes = %d, pool closes = %d, want one each", db.closeCalls, poolCloses)
+			}
+			if !tt.missingDir && fsys.closeCalls != 1 {
+				t.Errorf("source closes = %d, want 1", fsys.closeCalls)
+			}
+			if err != nil && (strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "secret-password")) {
+				t.Errorf("error exposed credentials: %v", err)
+			}
+			if strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), "secret-password") {
+				t.Errorf("logs exposed credentials: %s", logs.String())
+			}
+			wantMessage := "database migrations completed"
+			if tt.noChange {
+				wantMessage = "no pending database migrations"
+			}
+			if wantFailure && logs.Len() != 0 {
+				t.Errorf("unexpected success log: %s", logs.String())
+			} else if !wantFailure && strings.Count(logs.String(), wantMessage) != 1 {
+				t.Errorf("unexpected success logs: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestRunMigrationsPreservesCancellationAndFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db := &fakeDatabase{
+		version:  migratedb.NilVersion,
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		runError: errors.New("postgres://user:secret-password@localhost/db"),
+	}
+	fsys := fstest.MapFS{
+		"sql/000001_test.up.sql":   &fstest.MapFile{Data: []byte("SELECT 1;")},
+		"sql/000001_test.down.sql": &fstest.MapFile{Data: []byte("SELECT 1;")},
+	}
+	var logs bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- runMigrations(ctx, fsys, db, slog.New(slog.NewTextHandler(&logs, nil))) }()
+	select {
+	case <-db.started:
+	case <-time.After(5 * time.Second):
+		close(db.release)
+		t.Fatal("migration did not start")
+	}
+	cancel()
+	close(db.release)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrMigrationFailed) {
+			t.Fatalf("error = %v, want cancellation and migration failure", err)
+		}
+		if strings.Contains(err.Error(), "secret-password") || strings.Contains(logs.String(), "completed") {
+			t.Fatalf("unexpected error or logs: %v, %s", err, logs.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("migration did not stop")
+	}
+}
+
+func TestNoChangeWithUnlockFailureIsNotSuccess(t *testing.T) {
+	db := &fakeDatabase{version: 1, unlockError: errors.New("secret-password")}
+	fsys := fstest.MapFS{
+		"sql/000001_test.up.sql":   &fstest.MapFile{Data: []byte("SELECT 1;")},
+		"sql/000001_test.down.sql": &fstest.MapFile{Data: []byte("SELECT 1;")},
+	}
+	var logs bytes.Buffer
+	err := runMigrations(context.Background(), fsys, db, slog.New(slog.NewTextHandler(&logs, nil)))
+	if !errors.Is(err, ErrMigrationFailed) || strings.Contains(err.Error(), "secret-password") || logs.Len() != 0 {
+		t.Fatalf("unexpected error or logs: %v, %s", err, logs.String())
+	}
+}
+
+func TestRunMigrationsSanitizesLockTimeout(t *testing.T) {
+	fsys := fstest.MapFS{
+		"sql/000001_test.up.sql":   &fstest.MapFile{Data: []byte("SELECT 1;")},
+		"sql/000001_test.down.sql": &fstest.MapFile{Data: []byte("SELECT 1;")},
+	}
+	tests := []struct {
+		name        string
+		err         error
+		wantMigrate bool
+	}{
+		{"PostgreSQL", &migratedb.Error{Err: "try lock failed", OrigErr: &pgconn.PgError{Code: "55P03", Message: "secret-password"}}, false},
+		{"migrate", migrate.ErrLockTimeout, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := &fakeDatabase{version: migratedb.NilVersion, lockError: tt.err}
+			err := runMigrations(context.Background(), fsys, db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if !errors.Is(err, ErrLockTimeout) || errors.Is(err, migrate.ErrLockTimeout) != tt.wantMigrate || strings.Contains(err.Error(), "secret-password") {
+				t.Fatalf("error = %v, want sanitized lock timeout", err)
+			}
+		})
+	}
+}
+
+func TestInvalidMigrationFilenameIsSanitized(t *testing.T) {
+	fsys := fstest.MapFS{"sql/secret-password.sql": &fstest.MapFile{Data: []byte("SELECT 1;")}}
+	_, err := hasMigrations(fsys)
+	if err == nil || strings.Contains(err.Error(), "secret-password") {
+		t.Fatalf("error = %v, want sanitized filename error", err)
 	}
 }
 

@@ -45,7 +45,9 @@ $env:DATABASE_URL = 'postgres://localhost:5432/facturacion'
 go run ./cmd/migrate
 ```
 
-El comando indica cuándo no hay migraciones pendientes. La primera ejecución
+El comando indica cuándo no hay migraciones pendientes o se completaron las
+migraciones únicamente después de cerrar correctamente los recursos. Ante un
+error de cierre, informa el fallo sin registrar éxito. La primera ejecución
 crea `schema_migrations`, tabla técnica de seguimiento; no se crean tablas de
 negocio en esta etapa. Las migraciones no se ejecutan al iniciar la API para
 evitar que cada réplica intente cambiar el esquema durante el arranque y para
