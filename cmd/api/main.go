@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,8 +33,10 @@ func run() (*slog.Logger, error) {
 		return logger, fmt.Errorf("load configuration: %w", err)
 	}
 	logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	ctx, releaseSignals := signalContext(signals, func() { signal.Stop(signals) })
+	defer releaseSignals()
 
 	db, err := database.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -55,6 +58,28 @@ func run() (*slog.Logger, error) {
 		return logger, fmt.Errorf("create HTTP listener: %w", err)
 	}
 	return logger, serve(ctx, server, listener, 10*time.Second, logger)
+}
+
+func signalContext(signals <-chan os.Signal, stop func()) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-signals:
+		case <-quit:
+		}
+		// A second signal can be intercepted between the first receipt and stop.
+		// After stop completes, later signals regain the OS default behavior.
+		stop()
+		cancel()
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() { close(quit) })
+		<-done
+	}
 }
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener, shutdownTimeout time.Duration, logger *slog.Logger) error {

@@ -8,9 +8,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	apihttp "github.com/pabloeferreyra/RinconFacturacionAPI/internal/http"
@@ -26,6 +30,115 @@ func waitFor[T any](t *testing.T, ch <-chan T) T {
 		var zero T
 		return zero
 	}
+}
+
+func TestSignalContextOnSignal(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			signals := make(chan os.Signal, 2)
+			stopped := make(chan struct{})
+			var calls atomic.Int32
+			ctx, release := signalContext(signals, func() {
+				calls.Add(1)
+				close(stopped)
+			})
+			defer release()
+
+			signals <- sig
+			waitFor(t, stopped)
+			waitFor(t, ctx.Done())
+			release()
+			release()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("stop called %d times, want 1", got)
+			}
+		})
+	}
+}
+
+func TestSignalContextOnReturn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		signals := make(chan os.Signal, 2)
+		var calls atomic.Int32
+		ctx, release := signalContext(signals, func() {
+			calls.Add(1)
+		})
+
+		release()
+		synctest.Wait()
+		release()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("stop called %d times, want 1", got)
+		}
+		if err := ctx.Err(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("context error = %v, want canceled", err)
+		}
+	})
+}
+
+func TestSignalContextConcurrentSignalAndReturn(t *testing.T) {
+	for range 100 {
+		signals := make(chan os.Signal, 2)
+		var calls atomic.Int32
+		_, release := signalContext(signals, func() {
+			calls.Add(1)
+		})
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			signals <- os.Interrupt
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			release()
+		}()
+		close(start)
+		wg.Wait()
+		release()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("stop called %d times, want 1", got)
+		}
+	}
+}
+
+func TestSignalContextWaitsForStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		signals := make(chan os.Signal, 2)
+		started := make(chan struct{})
+		unblock := make(chan struct{})
+		var unblockOnce sync.Once
+		defer unblockOnce.Do(func() { close(unblock) })
+		ctx, release := signalContext(signals, func() {
+			close(started)
+			<-unblock
+		})
+
+		signals <- os.Interrupt
+		<-started
+		released := make(chan struct{})
+		go func() {
+			release()
+			close(released)
+		}()
+		synctest.Wait()
+		select {
+		case <-released:
+			t.Fatal("release returned before stop finished")
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("server context canceled before signal notifications were released")
+		default:
+		}
+		unblockOnce.Do(func() { close(unblock) })
+		<-released
+		<-ctx.Done()
+	})
 }
 
 func startServer(t *testing.T, handler http.Handler, shutdownTimeout time.Duration) (*http.Server, string, context.CancelFunc, <-chan error, *bytes.Buffer) {
