@@ -4,7 +4,7 @@ API de facturación electrónica en construcción.
 
 ## Ejecución local
 
-Se necesita Go 1.25 o posterior y una instancia PostgreSQL accesible. Configurá
+Se necesita Go 1.26.12 o posterior y una instancia PostgreSQL accesible. Configurá
 las siguientes variables de entorno:
 
 - `DATABASE_URL`: URL `postgres` o `postgresql` con host y nombre de base; es
