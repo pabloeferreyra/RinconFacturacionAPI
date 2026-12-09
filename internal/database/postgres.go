@@ -28,6 +28,9 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if err := ValidateTLS(&cfg.ConnConfig.Config); err != nil {
 		return nil, err
 	}
+	if cfg.HealthCheckPeriod <= 0 {
+		return nil, errors.New("PostgreSQL pool health check period must be positive")
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, errors.New("could not initialize PostgreSQL pool")

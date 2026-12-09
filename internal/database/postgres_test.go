@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestValidateTLS(t *testing.T) {
@@ -122,5 +123,56 @@ func TestOpenRejectsInsecureTLS(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "sslmode=verify-full") || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("Open error = %v, want sanitized TLS error", err)
+	}
+}
+
+func TestOpenHealthCheckPeriod(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+	t.Setenv("PGSSLROOTCERT", "")
+	t.Setenv("PGSSLCERT", "")
+	t.Setenv("PGSSLKEY", "")
+	t.Setenv("PGSERVICE", "")
+
+	tests := []struct {
+		name    string
+		period  string
+		wantErr bool
+	}{
+		{"default", "", false},
+		{"positive", "&pool_health_check_period=5s", false},
+		{"zero", "&pool_health_check_period=0s", true},
+		{"negative", "&pool_health_check_period=-1s", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			url := "postgres://user:secret@localhost/db?sslmode=verify-full&pool_min_conns=0&pool_min_idle_conns=0" + tt.period
+			cfg, err := pgxpool.ParseConfig(url)
+			if err != nil {
+				t.Fatal("could not parse test configuration")
+			}
+			pool, err := Open(context.Background(), url)
+			if tt.wantErr {
+				if pool != nil {
+					pool.Close()
+					t.Fatal("Open returned a pool for an invalid health check period")
+				}
+				if err == nil || !strings.Contains(err.Error(), "health check period") ||
+					strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), url) {
+					t.Fatalf("Open error = %v, want sanitized health check period error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			if pool == nil {
+				t.Fatal("Open returned a nil pool")
+			}
+			defer pool.Close()
+			if got := pool.Config().HealthCheckPeriod; got <= 0 || got != cfg.HealthCheckPeriod {
+				t.Fatalf("health check period = %v, want %v", got, cfg.HealthCheckPeriod)
+			}
+		})
 	}
 }
