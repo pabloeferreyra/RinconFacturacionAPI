@@ -86,6 +86,38 @@ func TestHealthEndpoints(t *testing.T) {
 	}
 }
 
+func TestReadinessWithCanceledContext(t *testing.T) {
+	var pingErr error
+	calls := 0
+	handler := NewRouter(pingerFunc(func(ctx context.Context) error {
+		calls++
+		pingErr = ctx.Err()
+		return pingErr
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	request := httptest.NewRequest(http.MethodGet, "/readyz", nil).WithContext(ctx)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if calls != 1 || !errors.Is(pingErr, context.Canceled) {
+		t.Errorf("Ping calls = %d, context error = %v; want 1 and context.Canceled", calls, pingErr)
+	}
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", recorder.Code)
+	}
+	if got := recorder.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON response: %v", err)
+	}
+	if len(body) != 1 || body["status"] != "not_ready" {
+		t.Errorf("body = %v, want status not_ready only", body)
+	}
+}
+
 func TestHeadEndpoints(t *testing.T) {
 	tests := []struct {
 		path      string
