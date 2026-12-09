@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,7 +28,7 @@ func waitFor[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-func startServer(t *testing.T, handler http.Handler, shutdownTimeout time.Duration) (*http.Server, string, context.CancelFunc, <-chan error) {
+func startServer(t *testing.T, handler http.Handler, shutdownTimeout time.Duration) (*http.Server, string, context.CancelFunc, <-chan error, *bytes.Buffer) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -34,17 +37,19 @@ func startServer(t *testing.T, handler http.Handler, shutdownTimeout time.Durati
 	server := &http.Server{Handler: handler}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, server, listener, shutdownTimeout) }()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	go func() { done <- serve(ctx, server, listener, shutdownTimeout, logger) }()
 	t.Cleanup(func() {
 		cancel()
 		_ = server.Close()
 		_ = listener.Close()
 	})
-	return server, "http://" + listener.Addr().String(), cancel, done
+	return server, "http://" + listener.Addr().String(), cancel, done, &logs
 }
 
 func TestServerStartsAndStops(t *testing.T) {
-	_, url, cancel, done := startServer(t, apihttp.NewRouter(nil), time.Second)
+	_, url, cancel, done, logs := startServer(t, apihttp.NewRouter(nil), time.Second)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(url + "/healthz")
 	if err != nil {
@@ -62,6 +67,9 @@ func TestServerStartsAndStops(t *testing.T) {
 	if err := waitFor(t, done); err != nil {
 		t.Fatalf("server shutdown: %v", err)
 	}
+	if got := logs.String(); strings.Count(got, "msg=\"HTTP server starting\"") != 1 || strings.Count(got, "msg=\"HTTP server stopped\"") != 1 {
+		t.Errorf("unexpected lifecycle logs: %s", got)
+	}
 }
 
 func TestServerPropagatesListenerError(t *testing.T) {
@@ -72,7 +80,7 @@ func TestServerPropagatesListenerError(t *testing.T) {
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err = serve(context.Background(), &http.Server{}, listener, time.Second)
+	err = serve(context.Background(), &http.Server{}, listener, time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err == nil || errors.Is(err, http.ErrServerClosed) || !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("serve error = %v, want closed listener error", err)
 	}
@@ -89,7 +97,7 @@ func TestGracefulShutdownWaitsForRequest(t *testing.T) {
 		<-release
 		w.WriteHeader(http.StatusNoContent)
 	})
-	server, url, cancel, done := startServer(t, handler, 3*time.Second)
+	server, url, cancel, done, _ := startServer(t, handler, 3*time.Second)
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	shuttingDown := make(chan struct{})
 	server.RegisterOnShutdown(func() { close(shuttingDown) })
@@ -138,7 +146,7 @@ func TestShutdownTimeoutClosesActiveConnection(t *testing.T) {
 		started <- r.Context()
 		<-release
 	})
-	_, url, cancel, done := startServer(t, handler, 100*time.Millisecond)
+	_, url, cancel, done, logs := startServer(t, handler, 100*time.Millisecond)
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	response := make(chan error, 1)
 	go func() {
@@ -151,8 +159,11 @@ func TestShutdownTimeoutClosesActiveConnection(t *testing.T) {
 	}()
 	requestCtx := waitFor(t, started)
 	cancel()
-	if err := waitFor(t, done); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("shutdown error = %v, want deadline exceeded", err)
+	if err := waitFor(t, done); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "graceful HTTP shutdown") {
+		t.Fatalf("shutdown error = %v, want graceful shutdown deadline exceeded", err)
+	}
+	if strings.Contains(logs.String(), "HTTP server stopped") {
+		t.Error("failed shutdown logged as a normal stop")
 	}
 	waitFor(t, requestCtx.Done())
 	if err := waitFor(t, response); err == nil {

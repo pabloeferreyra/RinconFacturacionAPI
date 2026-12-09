@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,24 +18,26 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
-		slog.Error("service stopped", "error", err)
+	logger, err := run()
+	if err != nil {
+		logger.Error("service failed", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run() (*slog.Logger, error) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	cfg, err := config.Load()
 	if err != nil {
-		return err
+		return logger, fmt.Errorf("load configuration: %w", err)
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	db, err := database.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
-		return err
+		return logger, fmt.Errorf("initialize PostgreSQL: %w", err)
 	}
 	defer db.Close()
 
@@ -49,35 +52,41 @@ func run() error {
 	}
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
-		return err
+		return logger, fmt.Errorf("create HTTP listener: %w", err)
 	}
-	logger.Info("HTTP server starting", "address", cfg.HTTPAddr)
-	return serve(ctx, server, listener, 10*time.Second)
+	return logger, serve(ctx, server, listener, 10*time.Second, logger)
 }
 
-func serve(ctx context.Context, server *http.Server, listener net.Listener, shutdownTimeout time.Duration) error {
+func serve(ctx context.Context, server *http.Server, listener net.Listener, shutdownTimeout time.Duration, logger *slog.Logger) error {
 	errs := make(chan error, 1)
 	go func() { errs <- server.Serve(listener) }()
+	logger.Info("HTTP server starting", "address", server.Addr)
 
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {
-			return err
+			return fmt.Errorf("HTTP server: %w", err)
 		}
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			closeErr := server.Close()
+			if closeErr != nil {
+				closeErr = fmt.Errorf("force close HTTP server: %w", closeErr)
+			}
 			serveErr := <-errs
 			if errors.Is(serveErr, http.ErrServerClosed) {
 				serveErr = nil
+			} else if serveErr != nil {
+				serveErr = fmt.Errorf("HTTP server: %w", serveErr)
 			}
-			return errors.Join(err, closeErr, serveErr)
+			return errors.Join(fmt.Errorf("graceful HTTP shutdown: %w", err), closeErr, serveErr)
 		}
 		if err := <-errs; !errors.Is(err, http.ErrServerClosed) {
-			return err
+			return fmt.Errorf("HTTP server: %w", err)
 		}
 	}
+	logger.Info("HTTP server stopped")
 	return nil
 }
