@@ -26,9 +26,33 @@ profile.cov
 go.work
 go.work.sum
 
-# env file
+# Local environment and configuration
 .env
+.env.*
+!.env.example
+*.local.yaml
+*.local.yml
+*.local.json
+*.local.toml
 
-# Editor/IDE
-# .idea/
-# .vscode/
+# Private keys and certificate bundles
+*.key
+*.key.pem
+*-key.pem
+*.private.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+
+# Local build, profiling and temporary files
+/bin/
+/dist/
+/tmp/
+*.prof
+*.pprof
+*.tmp
+
+# Local development tools
+.idea/
+.freebuff/

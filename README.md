@@ -39,6 +39,18 @@ Para ejecutar las pruebas:
 go test ./...
 ```
 
+## Integración continua
+
+CI se ejecuta en cada push a `main`, en pull requests dirigidos a `main` y
+manualmente. Comprueba formato, `go vet`, tests con detector de carreras,
+compilación, integridad de módulos y vulnerabilidades alcanzables con
+`govulncheck`. La prueba de integración PostgreSQL se omite en CI porque no se
+configura `MIGRATIONS_TEST_DATABASE_URL`.
+
+Antes de integrar cambios a `main`, verificá que CI haya finalizado
+correctamente. La ejecución de la prueba de integración con PostgreSQL real
+requiere una base de prueba y se realiza por separado.
+
 ## Migraciones PostgreSQL
 
 Las migraciones son SQL versionado en `migrations/sql/` y están embebidas en
