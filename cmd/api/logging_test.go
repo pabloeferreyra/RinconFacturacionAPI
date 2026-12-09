@@ -52,7 +52,7 @@ func TestRunListenerErrorPreservesCause(t *testing.T) {
 	}
 	defer listener.Close()
 	t.Setenv("HTTP_ADDR", listener.Addr().String())
-	t.Setenv("DATABASE_URL", "postgres://user:secret@127.0.0.1:1/db")
+	t.Setenv("DATABASE_URL", "postgres://user:secret@127.0.0.1:1/db?sslmode=verify-full")
 	t.Setenv("LOG_LEVEL", "ERROR")
 	logger, err := run()
 	var opErr *net.OpError

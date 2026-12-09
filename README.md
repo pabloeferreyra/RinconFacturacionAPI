@@ -8,7 +8,9 @@ Se necesita Go 1.25 o posterior y una instancia PostgreSQL accesible. Configurá
 las siguientes variables de entorno:
 
 - `DATABASE_URL`: URL `postgres` o `postgresql` con host y nombre de base; es
-  obligatoria. Si incluye puerto, debe estar entre 1 y 65535.
+  obligatoria. Si incluye puerto, debe estar entre 1 y 65535. La conexión
+  efectiva debe usar TLS con verificación de certificado y nombre de host
+  (`sslmode=verify-full`), también en desarrollo y migraciones.
 - `HTTP_ADDR`: dirección de escucha `host:puerto`; por defecto `:8080`.
 - `LOG_LEVEL`: `DEBUG`, `INFO`, `WARN` o `ERROR`, sin distinción entre
   mayúsculas y minúsculas; por defecto `INFO`.
@@ -16,9 +18,16 @@ las siguientes variables de entorno:
 Por ejemplo, en PowerShell, adaptando la URL a la configuración local:
 
 ```powershell
-$env:DATABASE_URL = 'postgres://localhost:5432/facturacion'
+$env:DATABASE_URL = 'postgres://localhost:5432/facturacion?sslmode=verify-full'
 go run ./cmd/api
 ```
+
+El servidor PostgreSQL debe ofrecer TLS con un certificado válido para el host
+configurado. Para una CA privada, suministrá su certificado mediante
+`sslrootcert` en la URL o `PGSSLROOTCERT`; los nombres y rutas deben corresponder
+al entorno. La configuración de pgx puede usar variables `PG*`, por lo que la
+aplicación valida la configuración TLS efectiva y rechaza destinos alternativos
+sin verificación.
 
 La URL del ejemplo no incluye credenciales. No subas valores reales ni secretos
 al repositorio. La aplicación conserva los endpoints existentes `GET /healthz`
@@ -41,7 +50,7 @@ asesor de PostgreSQL.
 Ejecutá las migraciones locales explícitamente:
 
 ```powershell
-$env:DATABASE_URL = 'postgres://localhost:5432/facturacion'
+$env:DATABASE_URL = 'postgres://localhost:5432/facturacion?sslmode=verify-full'
 go run ./cmd/migrate
 ```
 
@@ -84,7 +93,8 @@ se detienen en un límite seguro; la ejecución activa puede terminar antes de
 salir o alcanzar su límite. Fallas de red pueden retrasar estos límites.
 
 Para probar el bloqueo con PostgreSQL real, configurá
-`MIGRATIONS_TEST_DATABASE_URL` con una base de prueba y ejecutá
+`MIGRATIONS_TEST_DATABASE_URL` con una base de prueba que cumpla la política TLS
+y ejecutá
 `go test -count=1 ./internal/dbmigrate -run TestPostgresAdvisoryLock`. La prueba
 crea y elimina un esquema aislado y requiere permisos para hacerlo.
 

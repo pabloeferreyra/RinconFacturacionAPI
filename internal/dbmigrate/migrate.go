@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/database"
 )
 
 const (
@@ -78,6 +79,9 @@ func Run(ctx context.Context, databaseURL string, fsys fs.FS, logger *slog.Logge
 	connConfig, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
 		return errors.New("invalid PostgreSQL configuration")
+	}
+	if err := database.ValidateTLS(&connConfig.Config); err != nil {
+		return err
 	}
 	connConfig.RuntimeParams["statement_timeout"] = statementTimeout.String()
 	connConfig.RuntimeParams["lock_timeout"] = lockTimeout.String()

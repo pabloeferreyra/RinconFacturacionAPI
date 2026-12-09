@@ -252,6 +252,14 @@ func TestRunRejectsInvalidConnectionWithoutExposingIt(t *testing.T) {
 	}
 }
 
+func TestRunRejectsInsecureTLS(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+	err := Run(context.Background(), "postgres://user:secret-password@localhost/db?sslmode=disable", migrations.Files, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "sslmode=verify-full") || strings.Contains(err.Error(), "secret-password") {
+		t.Fatalf("Run() error = %v, want sanitized TLS error", err)
+	}
+}
+
 type closeableMigrations struct {
 	fstest.MapFS
 	closeErr   error
