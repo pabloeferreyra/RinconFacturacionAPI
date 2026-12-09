@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -46,9 +47,17 @@ func run() error {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	errs := make(chan error, 1)
-	go func() { errs <- server.ListenAndServe() }()
+	listener, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		return err
+	}
 	logger.Info("HTTP server starting", "address", cfg.HTTPAddr)
+	return serve(ctx, server, listener, 10*time.Second)
+}
+
+func serve(ctx context.Context, server *http.Server, listener net.Listener, shutdownTimeout time.Duration) error {
+	errs := make(chan error, 1)
+	go func() { errs <- server.Serve(listener) }()
 
 	select {
 	case err := <-errs:
@@ -56,10 +65,17 @@ func run() error {
 			return err
 		}
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			_ = server.Close()
+			closeErr := server.Close()
+			serveErr := <-errs
+			if errors.Is(serveErr, http.ErrServerClosed) {
+				serveErr = nil
+			}
+			return errors.Join(err, closeErr, serveErr)
+		}
+		if err := <-errs; !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
 	}
