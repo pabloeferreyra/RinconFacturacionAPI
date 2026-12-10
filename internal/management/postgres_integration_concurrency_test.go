@@ -113,7 +113,7 @@ func TestPostgresManagementConcurrencyRotateVsRevokeExtra(t *testing.T) {
 		t.Fatalf("original key state = %s, want revoked", state)
 	}
 	var successorCount int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM api_key WHERE replaced_by_key_id IS NOT NULL AND id <> $1::uuid`, issued.Key.ID).Scan(&successorCount); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM api_key WHERE id = $1::uuid AND replaced_by_key_id IS NOT NULL`, issued.Key.ID).Scan(&successorCount); err != nil {
 		t.Fatal(err)
 	}
 	if reason == "rotated" {

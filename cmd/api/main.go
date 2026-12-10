@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/admin"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/auth"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/config"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/database"
@@ -57,9 +58,22 @@ func run() (*slog.Logger, error) {
 	logger.Info("pepper loaded", "versions", peppers.Versions(), "active", peppers.ActiveVersion())
 	authenticator := auth.New(auth.NewRepository(db), peppers, logger)
 
+	adminAuth := admin.NewAuthService(db)
+	adminOps := admin.NewOperatorService(db)
+	adminHandler := admin.NewHandler(adminAuth, adminOps)
+	adminMux := http.NewServeMux()
+	admin.RegisterRoutes(adminMux, adminHandler)
+	clientRouter := apihttp.NewRouter(db, authenticator.Middleware)
+
 	server := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           apihttp.NewRouter(db, authenticator.Middleware),
+		Addr: cfg.HTTPAddr,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if len(r.URL.Path) >= 7 && r.URL.Path[:7] == "/admin/" || r.URL.Path == "/admin" {
+				adminAuth.Middleware(adminMux).ServeHTTP(w, r)
+				return
+			}
+			clientRouter.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

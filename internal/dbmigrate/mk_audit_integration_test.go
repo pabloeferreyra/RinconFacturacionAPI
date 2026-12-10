@@ -64,7 +64,7 @@ func TestPostgresMKAuditMigration(t *testing.T) {
 	if err := migrator.Up(); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	if err := migrator.Steps(-2); err != nil {
+	if err := migrator.Steps(-3); err != nil {
 		t.Fatalf("rollback empty audit migration: %v", err)
 	}
 	var absent bool

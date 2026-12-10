@@ -109,7 +109,7 @@ func TestPostgresAPIApplicationsMigration(t *testing.T) {
 	if err := migrator.Up(); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	if err := migrator.Steps(-1); err != nil {
+	if err := migrator.Steps(-2); err != nil {
 		t.Fatalf("empty rollback: %v", err)
 	}
 	check(`SELECT to_regclass('application') IS NULL AND to_regclass('api_key') IS NULL
