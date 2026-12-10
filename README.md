@@ -69,8 +69,9 @@ go run ./cmd/migrate
 El comando indica cuándo no hay migraciones pendientes o se completaron las
 migraciones únicamente después de cerrar correctamente los recursos. Ante un
 error de cierre, informa el fallo sin registrar éxito. La primera ejecución
-crea `schema_migrations`, tabla técnica de seguimiento, y las tablas de tenants
-y credenciales fiscales. Las migraciones no se ejecutan al iniciar la API para
+crea `schema_migrations`, tabla técnica de seguimiento, y las tablas de tenants,
+credenciales fiscales, MK, envolturas, workers, accesos, leases y evidencia. Las
+migraciones no se ejecutan al iniciar la API para
 evitar que cada réplica intente cambiar el esquema durante el arranque y para
 mantener el cambio de esquema como una operación de despliegue controlada.
 
@@ -113,6 +114,33 @@ canónico antes de usarlo. Un intento de reversión con datos mediante
 `golang-migrate` puede dejar la versión marcada como `dirty`; inspeccioná y
 resolvé ese estado según el procedimiento de recuperación.
 
+La migración de MK y envolturas también rechaza su reversión si cualquiera de
+sus dos tablas contiene datos. Una envoltura solo se inserta con la MK activa y
+no puede borrarse: su identidad, nonce, contexto y fecha de creación son
+inmutables. Se pueden actualizar estado, versión de fila y fechas de transición;
+`wrapped_dek` solo puede vaciarse al purgar y una purga no puede revertirse.
+La purga lógica no elimina copias en backups o WAL. Esta etapa no implementa
+el protocolo de rotación ni autoriza por sí sola la destrucción física de una
+MK. Pasar una MK a `destroyed` exige una transacción `READ COMMITTED` y ninguna
+envoltura dependiente en un estado distinto de `purged`; otros aislamientos se
+rechazan para evitar una verificación basada en un snapshot anterior.
+
+La migración de workers rechaza su reversión si cualquiera de sus cuatro tablas
+contiene datos. La admisión de un lease bloquea primero la MK y comprueba su
+estado y generación, la instancia y su acceso; rechaza instancias con evidencia
+de terminación. La admisión, la terminación de una instancia y el registro de
+evidencia de cierre ordenado requieren `READ COMMITTED`.
+La evidencia de terminación es única por época y puede respaldar leases de esa
+instancia para distintas MK; para encontrarlas se relaciona la evidencia con
+los accesos de esa época. Los leases `stalled` requieren resolución con
+referencia y responsable; nunca vuelven a `open`. Una operación solo puede
+tener un lease `open` o `stalled` por ambiente criptográfico y versión de MK,
+independientemente del worker; los estados terminales permiten reintentos.
+El protocolo completo de
+drenaje, la validación externa de evidencia Swarm y el fencing antes de cada
+uso criptográfico siguen pendientes. Los datos de evidencia no deben contener
+secretos.
+
 Para probar el bloqueo con PostgreSQL real, configurá
 `MIGRATIONS_TEST_DATABASE_URL` con una base de prueba que cumpla la política TLS
 y ejecutá
@@ -120,6 +148,8 @@ y ejecutá
 crea y elimina un esquema aislado y requiere permisos para hacerlo.
 Con la misma configuración, `go test -count=1 ./internal/dbmigrate -run
 TestPostgresCredentialsMigration` verifica la migración de negocio.
+`go test -count=1 ./internal/dbmigrate -run TestPostgresWorkerMKMigration`
+verifica las restricciones y carreras de la migración de workers.
 
 ### Consultar versión y resolver fallas
 

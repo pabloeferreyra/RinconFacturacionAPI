@@ -221,4 +221,8 @@ func TestPostgresCredentialsMigration(t *testing.T) {
 	if err := conn.QueryRow(ctx, "SELECT count(*) FROM credential_version").Scan(&count); err != nil || count != 2 {
 		t.Fatalf("versions after rejected rollback = %d, error = %v", count, err)
 	}
+
+	t.Run("MK and wrappers", func(t *testing.T) {
+		testMKWrappersMigration(t, conn, migrator)
+	})
 }
