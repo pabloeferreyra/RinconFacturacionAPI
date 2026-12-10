@@ -69,8 +69,8 @@ go run ./cmd/migrate
 El comando indica cuándo no hay migraciones pendientes o se completaron las
 migraciones únicamente después de cerrar correctamente los recursos. Ante un
 error de cierre, informa el fallo sin registrar éxito. La primera ejecución
-crea `schema_migrations`, tabla técnica de seguimiento; no se crean tablas de
-negocio en esta etapa. Las migraciones no se ejecutan al iniciar la API para
+crea `schema_migrations`, tabla técnica de seguimiento, y las tablas de tenants
+y credenciales fiscales. Las migraciones no se ejecutan al iniciar la API para
 evitar que cada réplica intente cambiar el esquema durante el arranque y para
 mantener el cambio de esquema como una operación de despliegue controlada.
 
@@ -104,11 +104,22 @@ inmediatamente: puede durar hasta el timeout de PostgreSQL. Las migraciones
 se detienen en un límite seguro; la ejecución activa puede terminar antes de
 salir o alcanzar su límite. Fallas de red pueden retrasar estos límites.
 
+La reversión de la migración de tenants y credenciales solo está permitida si
+sus cuatro tablas están vacías. Las versiones de credenciales no pueden
+eliminarse ni modificarse en sus campos de contenido; solo pueden cambiar sus
+estados y fechas de estado. `updated_at` debe actualizarse al modificar un tenant
+o una credencial. La aplicación deberá validar el contexto criptográfico
+canónico antes de usarlo. Un intento de reversión con datos mediante
+`golang-migrate` puede dejar la versión marcada como `dirty`; inspeccioná y
+resolvé ese estado según el procedimiento de recuperación.
+
 Para probar el bloqueo con PostgreSQL real, configurá
 `MIGRATIONS_TEST_DATABASE_URL` con una base de prueba que cumpla la política TLS
 y ejecutá
 `go test -count=1 ./internal/dbmigrate -run TestPostgresAdvisoryLock`. La prueba
 crea y elimina un esquema aislado y requiere permisos para hacerlo.
+Con la misma configuración, `go test -count=1 ./internal/dbmigrate -run
+TestPostgresCredentialsMigration` verifica la migración de negocio.
 
 ### Consultar versión y resolver fallas
 

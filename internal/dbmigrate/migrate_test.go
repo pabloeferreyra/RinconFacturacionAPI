@@ -133,7 +133,8 @@ func TestHasMigrations(t *testing.T) {
 		want    bool
 		wantErr bool
 	}{
-		{"empty embedded directory", migrations.Files, false, false},
+		{"empty directory", fstest.MapFS{"sql/README.md": &fstest.MapFile{Data: []byte("empty")}}, false, false},
+		{"embedded migrations", migrations.Files, true, false},
 		{"migration present", fstest.MapFS{
 			"sql/000001_test.up.sql":   &fstest.MapFile{Data: []byte("SELECT 1;")},
 			"sql/000001_test.down.sql": &fstest.MapFile{Data: []byte("SELECT 1;")},
