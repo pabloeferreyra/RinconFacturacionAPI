@@ -66,13 +66,27 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	oc, ok := OperatorFromContext(r.Context())
 	if ok {
-		_ = h.auth.Logout(r.Context(), oc.Session.ID, oc.Operator.ID, clientIP(r), r.UserAgent())
+		if err := h.auth.Logout(r.Context(), oc.Session.ID, oc.Operator.ID, clientIP(r), r.UserAgent()); err != nil {
+			clearAdminCookie(w)
+			writeAdminError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: "__Host-rf_admin_session", Value: "", Path: "/", HttpOnly: true, Secure: true,
-		SameSite: http.SameSiteStrictMode, Expires: time.Unix(0, 0), MaxAge: -1,
-	})
+	clearAdminCookie(w)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func clearAdminCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "__Host-rf_admin_session",
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+		Expires:  time.Unix(0, 0),
+		MaxAge:   -1,
+	})
 }
 
 func (h *Handler) CurrentSession(w http.ResponseWriter, r *http.Request) {
@@ -291,12 +305,5 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func clientIP(r *http.Request) string {
-	host := r.RemoteAddr
-	// strip port
-	for i := len(host) - 1; i >= 0; i-- {
-		if host[i] == ':' {
-			return host[:i]
-		}
-	}
-	return host
+	return clientIPFromRequest(r)
 }

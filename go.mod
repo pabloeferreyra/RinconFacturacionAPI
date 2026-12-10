@@ -7,7 +7,10 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 )
 
-require golang.org/x/sys v0.38.0 // indirect
+require (
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+)
 
 require (
 	github.com/jackc/pgerrcode v0.0.0-20220416144525-469b46aa5efa // indirect

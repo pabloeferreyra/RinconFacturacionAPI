@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -59,8 +60,9 @@ func randomToken() (string, []byte, error) {
 	if _, err := rand.Read(b); err != nil {
 		return "", nil, err
 	}
-	sum := sha256.Sum256(b)
-	return base64.RawURLEncoding.EncodeToString(b), sum[:], nil
+	encoded := base64.RawURLEncoding.EncodeToString(b)
+	sum := sha256.Sum256([]byte(encoded))
+	return encoded, sum[:], nil
 }
 
 func hashToken(raw string) []byte {
@@ -76,116 +78,151 @@ func (s *AuthService) Login(ctx context.Context, username, password, clientIP, u
 	var resultCSRF string
 	var resultTokenRaw string
 
-	err := s.withinTx(ctx, func(tx pgx.Tx) error {
-		// Throttle check.
-		for _, key := range []struct {
-			typ, val string
-		}{{"username", username}, {"ip", clientIP}} {
-			rec, err := s.throttle.Get(ctx, tx, key.typ, key.val)
-			if err == nil && rec.LockedUntil != nil && rec.LockedUntil.After(now) {
-				_ = s.audit.Insert(ctx, tx, AuditEvent{
-					EventType: "operator_login_failed", OccurredAt: now, Result: "failure",
-					Username: strPtr(username), ClientIP: strPtr(clientIP), UserAgent: strPtr(userAgent),
-					ReasonCode: strPtr("throttled"),
-				})
-				return ErrThrottled
-			}
-		}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("begin login transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
-		op, err := s.ops.GetByUsername(ctx, tx, username)
-		if errors.Is(err, ErrNotFound) {
-			_, _ = VerifyPassword(password, dummyPasswordHash)
-			_ = s.throttle.RecordFailure(ctx, tx, "username", username, now)
-			_ = s.throttle.RecordFailure(ctx, tx, "ip", clientIP, now)
-			_ = s.audit.Insert(ctx, tx, AuditEvent{
-				EventType: "operator_login_failed", OccurredAt: now, Result: "failure",
-				Username: strPtr(username), ClientIP: strPtr(clientIP), UserAgent: strPtr(userAgent),
-				ReasonCode: strPtr("invalid_credentials"),
-			})
-			return ErrInvalidCredentials
+	recordFailure := func(actorID *string, reason string) error {
+		if err := s.throttle.RecordFailure(ctx, tx, "username", username, now); err != nil {
+			return fmt.Errorf("record username throttle: %w", err)
 		}
-		if err != nil {
-			return err
-		}
-		if op.State != "active" {
-			_ = s.throttle.RecordFailure(ctx, tx, "username", username, now)
-			_ = s.throttle.RecordFailure(ctx, tx, "ip", clientIP, now)
-			_ = s.audit.Insert(ctx, tx, AuditEvent{
-				EventType: "operator_login_failed", OccurredAt: now, Result: "failure",
-				ActorOperatorID: &op.ID, TargetOperatorID: &op.ID,
-				Username: strPtr(username), ClientIP: strPtr(clientIP), UserAgent: strPtr(userAgent),
-				ReasonCode: strPtr("operator_disabled"),
-			})
-			return ErrInvalidCredentials
-		}
-		ok, err := VerifyPassword(password, op.PasswordHash)
-		if err != nil || !ok {
-			_ = s.throttle.RecordFailure(ctx, tx, "username", username, now)
-			_ = s.throttle.RecordFailure(ctx, tx, "ip", clientIP, now)
-			_ = s.audit.Insert(ctx, tx, AuditEvent{
-				EventType: "operator_login_failed", OccurredAt: now, Result: "failure",
-				ActorOperatorID: &op.ID, TargetOperatorID: &op.ID,
-				Username: strPtr(username), ClientIP: strPtr(clientIP), UserAgent: strPtr(userAgent),
-				ReasonCode: strPtr("invalid_credentials"),
-			})
-			return ErrInvalidCredentials
-		}
-
-		// Rehash if needed, without changing password_changed_at.
-		if NeedsRehash(op.PasswordHash) {
-			newHash, err := HashPassword(password)
-			if err == nil {
-				_ = s.ops.UpdatePassword(ctx, tx, op.ID, newHash, op.PasswordChangedAt)
-				op.PasswordHash = newHash
-			}
-		}
-
-		// Clear username throttle on success.
-		_ = s.throttle.Delete(ctx, tx, "username", username)
-
-		tokenRaw, tokenHash, err := randomToken()
-		if err != nil {
-			return err
-		}
-		csrfRaw, csrfHash, err := randomToken()
-		if err != nil {
-			return err
-		}
-		sessionID, err := newAdminUUID()
-		if err != nil {
-			return err
-		}
-		sess := Session{
-			ID:            sessionID,
-			OperatorID:    op.ID,
-			TokenHash:     tokenHash,
-			CSRFTokenHash: csrfHash,
-			CreatedAt:     now,
-			LastSeenAt:    now,
-			ExpiresAt:     now.Add(sessionAbsoluteTTL),
-			IdleExpiresAt: now.Add(sessionIdleTTL),
-			ClientIP:      parseIPPtr(clientIP),
-			UserAgent:     strPtr(userAgent),
-		}
-		if err := s.sessions.Create(ctx, tx, sess); err != nil {
-			return err
+		if err := s.throttle.RecordFailure(ctx, tx, "ip", clientIP, now); err != nil {
+			return fmt.Errorf("record ip throttle: %w", err)
 		}
 		if err := s.audit.Insert(ctx, tx, AuditEvent{
-			EventType: "operator_login_succeeded", OccurredAt: now, Result: "success",
-			ActorOperatorID: &op.ID, TargetOperatorID: &op.ID, SessionID: &sessionID,
+			EventType: "operator_login_failed", OccurredAt: now, Result: "failure",
+			ActorOperatorID: actorID, TargetOperatorID: actorID,
 			Username: strPtr(username), ClientIP: strPtr(clientIP), UserAgent: strPtr(userAgent),
+			ReasonCode: strPtr(reason),
 		}); err != nil {
-			return err
+			return fmt.Errorf("record login failure audit: %w", err)
 		}
-		resultOp = op
-		resultSess = sess
-		resultCSRF = csrfRaw
-		// tokenRaw is returned via closure variable; store in outer
-		resultTokenRaw = tokenRaw
 		return nil
-	})
+	}
+
+	// Throttle check.
+	throttled := false
+	for _, key := range []struct {
+		typ, val string
+	}{{"username", username}, {"ip", clientIP}} {
+		rec, err := s.throttle.Get(ctx, tx, key.typ, key.val)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return Operator{}, Session{}, "", "", fmt.Errorf("get throttle: %w", err)
+		}
+		if err == nil && rec.LockedUntil != nil && rec.LockedUntil.After(now) {
+			throttled = true
+		}
+	}
+	if throttled {
+		if err := s.audit.Insert(ctx, tx, AuditEvent{
+			EventType: "operator_login_failed", OccurredAt: now, Result: "failure",
+			Username: strPtr(username), ClientIP: strPtr(clientIP), UserAgent: strPtr(userAgent),
+			ReasonCode: strPtr("throttled"),
+		}); err != nil {
+			return Operator{}, Session{}, "", "", fmt.Errorf("record throttled login audit: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Operator{}, Session{}, "", "", fmt.Errorf("commit throttled login audit: %w", err)
+		}
+		return Operator{}, Session{}, "", "", ErrThrottled
+	}
+
+	op, err := s.ops.GetByUsername(ctx, tx, username)
+	if errors.Is(err, ErrNotFound) {
+		if err := recordFailure(nil, "invalid_credentials"); err != nil {
+			return Operator{}, Session{}, "", "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Operator{}, Session{}, "", "", fmt.Errorf("commit login failure: %w", err)
+		}
+		_ = dummyPasswordHash
+		_, _ = VerifyPassword(password, dummyPasswordHash)
+		return Operator{}, Session{}, "", "", ErrInvalidCredentials
+	}
 	if err != nil {
-		return Operator{}, Session{}, "", "", err
+		return Operator{}, Session{}, "", "", fmt.Errorf("get operator: %w", err)
+	}
+	if op.State != "active" {
+		actorID := &op.ID
+		if err := recordFailure(actorID, "operator_disabled"); err != nil {
+			return Operator{}, Session{}, "", "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Operator{}, Session{}, "", "", fmt.Errorf("commit login failure: %w", err)
+		}
+		return Operator{}, Session{}, "", "", ErrInvalidCredentials
+	}
+	ok, err := VerifyPassword(password, op.PasswordHash)
+	if err != nil || !ok {
+		actorID := &op.ID
+		if err := recordFailure(actorID, "invalid_credentials"); err != nil {
+			return Operator{}, Session{}, "", "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Operator{}, Session{}, "", "", fmt.Errorf("commit login failure: %w", err)
+		}
+		return Operator{}, Session{}, "", "", ErrInvalidCredentials
+	}
+
+	// Rehash if needed, without changing password_changed_at.
+	if NeedsRehash(op.PasswordHash) {
+		newHash, err := HashPassword(password)
+		if err == nil {
+			if err := s.ops.UpdatePassword(ctx, tx, op.ID, newHash, op.PasswordChangedAt); err != nil {
+				return Operator{}, Session{}, "", "", fmt.Errorf("rehash password: %w", err)
+			}
+			op.PasswordHash = newHash
+		}
+	}
+
+	// Clear username throttle on success.
+	if err := s.throttle.Delete(ctx, tx, "username", username); err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("clear username throttle: %w", err)
+	}
+
+	tokenRaw, tokenHash, err := randomToken()
+	if err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("generate session token: %w", err)
+	}
+	csrfRaw, csrfHash, err := randomToken()
+	if err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("generate csrf token: %w", err)
+	}
+	sessionID, err := newAdminUUID()
+	if err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("generate session id: %w", err)
+	}
+	sess := Session{
+		ID:            sessionID,
+		OperatorID:    op.ID,
+		TokenHash:     tokenHash,
+		CSRFTokenHash: csrfHash,
+		CreatedAt:     now,
+		LastSeenAt:    now,
+		ExpiresAt:     now.Add(sessionAbsoluteTTL),
+		IdleExpiresAt: now.Add(sessionIdleTTL),
+		ClientIP:      parseIPPtr(clientIP),
+		UserAgent:     strPtr(userAgent),
+	}
+	if err := s.sessions.Create(ctx, tx, sess); err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("create session: %w", err)
+	}
+	if err := s.audit.Insert(ctx, tx, AuditEvent{
+		EventType: "operator_login_succeeded", OccurredAt: now, Result: "success",
+		ActorOperatorID: &op.ID, TargetOperatorID: &op.ID, SessionID: &sessionID,
+		Username: strPtr(username), ClientIP: strPtr(clientIP), UserAgent: strPtr(userAgent),
+	}); err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("record login success audit: %w", err)
+	}
+	resultOp = op
+	resultSess = sess
+	resultCSRF = csrfRaw
+	resultTokenRaw = tokenRaw
+
+	if err := tx.Commit(ctx); err != nil {
+		return Operator{}, Session{}, "", "", fmt.Errorf("commit login: %w", err)
 	}
 	_ = resultSess.TokenHash
 	return resultOp, resultSess, resultTokenRaw, resultCSRF, nil
@@ -194,7 +231,9 @@ func (s *AuthService) Login(ctx context.Context, username, password, clientIP, u
 func (s *AuthService) Logout(ctx context.Context, sessionID, actorID, clientIP, userAgent string) error {
 	now := s.nowUTC()
 	return s.withinTx(ctx, func(tx pgx.Tx) error {
-		_, _ = s.sessions.Revoke(ctx, tx, sessionID, "logout", now)
+		if _, err := s.sessions.Revoke(ctx, tx, sessionID, "logout", now); err != nil {
+			return err
+		}
 		return s.audit.Insert(ctx, tx, AuditEvent{
 			EventType: "operator_logout", OccurredAt: now, Result: "success",
 			ActorOperatorID: strPtrOrNil(actorID), SessionID: strPtr(sessionID),
@@ -250,7 +289,13 @@ func (s *AuthService) ValidateSession(ctx context.Context, rawToken string) (Ope
 func (s *AuthService) RevokeSession(ctx context.Context, sessionID, actorID, reason, clientIP, userAgent string) error {
 	now := s.nowUTC()
 	return s.withinTx(ctx, func(tx pgx.Tx) error {
-		_, _ = s.sessions.Revoke(ctx, tx, sessionID, reason, now)
+		revoked, err := s.sessions.Revoke(ctx, tx, sessionID, reason, now)
+		if err != nil {
+			return err
+		}
+		if !revoked {
+			return ErrNotFound
+		}
 		return s.audit.Insert(ctx, tx, AuditEvent{
 			EventType: "operator_session_revoked", OccurredAt: now, Result: "success",
 			ActorOperatorID: strPtrOrNil(actorID), SessionID: strPtr(sessionID),

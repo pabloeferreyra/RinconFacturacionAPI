@@ -27,7 +27,7 @@ func (r *ThrottleRepository) RecordFailure(ctx context.Context, tx pgx.Tx, keyTy
 				WHEN operator_login_throttle.locked_until IS NOT NULL
 				     AND operator_login_throttle.locked_until <= $3
 				THEN $3
-				WHEN operator_login_throttle.window_started_at < $3 - interval '15 minutes'
+				WHEN operator_login_throttle.window_started_at <= $3 - interval '15 minutes'
 				THEN $3
 				ELSE operator_login_throttle.window_started_at
 			END,
@@ -38,7 +38,7 @@ func (r *ThrottleRepository) RecordFailure(ctx context.Context, tx pgx.Tx, keyTy
 				WHEN operator_login_throttle.locked_until IS NOT NULL
 				     AND operator_login_throttle.locked_until <= $3
 				THEN 1
-				WHEN operator_login_throttle.window_started_at < $3 - interval '15 minutes'
+				WHEN operator_login_throttle.window_started_at <= $3 - interval '15 minutes'
 				THEN 1
 				ELSE operator_login_throttle.failed_count + 1
 			END,
@@ -49,7 +49,7 @@ func (r *ThrottleRepository) RecordFailure(ctx context.Context, tx pgx.Tx, keyTy
 				WHEN operator_login_throttle.locked_until IS NOT NULL
 				     AND operator_login_throttle.locked_until <= $3
 				THEN NULL
-				WHEN operator_login_throttle.window_started_at < $3 - interval '15 minutes'
+				WHEN operator_login_throttle.window_started_at <= $3 - interval '15 minutes'
 				THEN NULL
 				WHEN operator_login_throttle.failed_count + 1 >= 5
 				THEN $3 + interval '15 minutes'

@@ -69,6 +69,11 @@ func run() (*slog.Logger, error) {
 		Addr: cfg.HTTPAddr,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if len(r.URL.Path) >= 7 && r.URL.Path[:7] == "/admin/" || r.URL.Path == "/admin" {
+				// The login endpoint must be reachable without an existing session.
+				if r.URL.Path == "/admin/sessions" && r.Method == http.MethodPost {
+					adminMux.ServeHTTP(w, r)
+					return
+				}
 				adminAuth.Middleware(adminMux).ServeHTTP(w, r)
 				return
 			}
