@@ -10,10 +10,18 @@ import (
 	"strings"
 )
 
+const (
+	defaultPepperDir = "/run/secrets"
+	minPepperVersion = 1
+	maxPepperVersion = 32767
+)
+
 type Config struct {
-	HTTPAddr    string
-	DatabaseURL string
-	LogLevel    slog.Level
+	HTTPAddr            string
+	DatabaseURL         string
+	LogLevel            slog.Level
+	PepperDir           string
+	PepperActiveVersion uint16
 }
 
 func Load() (Config, error) {
@@ -54,5 +62,37 @@ func Load() (Config, error) {
 	default:
 		return Config{}, errors.New("LOG_LEVEL must be DEBUG, INFO, WARN, or ERROR")
 	}
+	cfg.PepperDir = os.Getenv("PEPPER_DIR")
+	if cfg.PepperDir == "" {
+		cfg.PepperDir = defaultPepperDir
+	}
+	activeVersion, err := parsePepperActiveVersion(os.Getenv("PEPPER_ACTIVE_VERSION"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.PepperActiveVersion = activeVersion
 	return cfg, nil
+}
+
+// parsePepperActiveVersion validates a decimal version without echoing the
+// configuration value in the returned error. Only ASCII digits are accepted: no
+// spaces, no signs and no leading zeros.
+func parsePepperActiveVersion(raw string) (uint16, error) {
+	invalid := errors.New("PEPPER_ACTIVE_VERSION must be a decimal integer between 1 and 32767")
+	if raw == "" {
+		return 0, errors.New("PEPPER_ACTIVE_VERSION is required")
+	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return 0, invalid
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, invalid
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minPepperVersion || n > maxPepperVersion {
+		return 0, invalid
+	}
+	return uint16(n), nil
 }

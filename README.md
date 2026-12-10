@@ -70,7 +70,8 @@ El comando indica cuándo no hay migraciones pendientes o se completaron las
 migraciones únicamente después de cerrar correctamente los recursos. Ante un
 error de cierre, informa el fallo sin registrar éxito. La primera ejecución
 crea `schema_migrations`, tabla técnica de seguimiento, y las tablas de tenants,
-credenciales fiscales, MK, envolturas, workers, accesos, leases y evidencia. Las
+credenciales fiscales, MK, envolturas, workers, accesos, leases, evidencia y
+eventos de auditoría, aplicaciones y API Keys. Las
 migraciones no se ejecutan al iniciar la API para
 evitar que cada réplica intente cambiar el esquema durante el arranque y para
 mantener el cambio de esquema como una operación de despliegue controlada.
@@ -141,6 +142,34 @@ drenaje, la validación externa de evidencia Swarm y el fencing antes de cada
 uso criptográfico siguen pendientes. Los datos de evidencia no deben contener
 secretos.
 
+La auditoría criptográfica es append-only y su migración solo puede revertirse
+si no existen eventos. Los actores externos y las referencias de evidencia son
+UUID opacos; el actor worker referencia su instancia exacta. No hay campos de
+metadatos libres ni material criptográfico. Los eventos exitosos de lease y de
+envoltura identifican el lease o la envoltura exactos. Los productores deben generar
+identificadores sin secretos y no registrar errores SQL sin sanear: los tipos
+por sí solos no pueden comprobar su contenido. Los eventos de cambios en la
+base pueden insertarse en la misma transacción; para conservar un fallo luego
+de un rollback se necesita otra transacción. Si el recurso fallido aún no
+existe, sus identificadores se registran en campos de intento sin FK; una
+correlación puede vincular el evento con otros registros. Las protecciones no
+impiden alteraciones por superusuarios o administradores del servidor.
+
+La migración de aplicaciones agrega estado a los tenants y conserva el historial
+de API Keys y auditoría. Su reversión requiere las tres tablas nuevas vacías y
+todos los tenants activos. Deshabilitar un tenant o aplicación no revoca claves
+automáticamente: el futuro servicio deberá hacerlo en la misma transacción.
+Las claves revocadas no se reactivan. PostgreSQL almacena solo el HMAC del
+token, nunca el token ni el pepper; su provisión y rotación siguen pendientes.
+
+La autenticación de API Keys usa el formato aprobado
+`rfk_{key_id}_{secret}`: UUID en 32 caracteres hexadecimales minúsculos y
+secreto de 32 bytes en base64url sin padding. El parseo será por posiciones
+fijas; la verificación calcula HMAC-SHA256 del token completo con el pepper de
+la versión correspondiente y compara en tiempo constante. El middleware protege
+las rutas no públicas; salud y disponibilidad permanecen públicas. El pepper no
+está en PostgreSQL y el cargador existente valida las versiones requeridas.
+
 Para probar el bloqueo con PostgreSQL real, configurá
 `MIGRATIONS_TEST_DATABASE_URL` con una base de prueba que cumpla la política TLS
 y ejecutá
@@ -150,6 +179,10 @@ Con la misma configuración, `go test -count=1 ./internal/dbmigrate -run
 TestPostgresCredentialsMigration` verifica la migración de negocio.
 `go test -count=1 ./internal/dbmigrate -run TestPostgresWorkerMKMigration`
 verifica las restricciones y carreras de la migración de workers.
+`go test -count=1 ./internal/dbmigrate -run TestPostgresMKAuditMigration`
+verifica la migración de auditoría.
+`go test -count=1 ./internal/dbmigrate -run TestPostgresAPIApplicationsMigration`
+verifica la migración de aplicaciones y API Keys.
 
 ### Consultar versión y resolver fallas
 

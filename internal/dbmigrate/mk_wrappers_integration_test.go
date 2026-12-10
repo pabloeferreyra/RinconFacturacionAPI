@@ -31,7 +31,7 @@ func testMKWrappersMigration(t *testing.T, conn *pgx.Conn, migrator *migrate.Mig
 			t.Fatalf("query %s: error = %v, want PostgreSQL code %s", query, err, code)
 		}
 	}
-	if err := migrator.Steps(-2); err != nil {
+	if err := migrator.Steps(-4); err != nil {
 		t.Fatalf("roll back empty MK migration: %v", err)
 	}
 	var absent bool
@@ -116,7 +116,8 @@ func testMKWrappersMigration(t *testing.T, conn *pgx.Conn, migrator *migrate.Mig
 		{"change wrapped material", `UPDATE dek_wrapper SET wrapped_dek = decode(repeat('02', 48), 'hex') WHERE mk_version = 1`, "23514"},
 		{"change context", `UPDATE dek_wrapper SET ctx_bytes = '\x02' WHERE mk_version = 1`, "23514"},
 		{"delete wrapper", `DELETE FROM dek_wrapper WHERE mk_version = 1`, "23514"},
-		{"truncate wrapper", `TRUNCATE dek_wrapper`, "23514"},
+		{"truncate wrapper", `TRUNCATE dek_wrapper`, "0A000"},
+		{"truncate wrapper and audit", `TRUNCATE dek_wrapper, mk_audit_event`, "23514"},
 		{"delete referenced MK", `DELETE FROM mk_lifecycle WHERE crypto_environment = 'prod' AND mk_version = 1`, "23503"},
 		{"delete referenced DEK", `DELETE FROM credential_dek WHERE credential_id = '22222222-2222-4222-8222-222222222222' AND dek_version = 2`, "23503"},
 		{"zero MK version", `INSERT INTO mk_lifecycle VALUES ('prod', 0, 'active', 0, now(), now(), NULL, NULL, NULL)`, "23514"},

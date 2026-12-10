@@ -64,7 +64,7 @@ func TestPostgresWorkerMKMigration(t *testing.T) {
 	if err := migrator.Up(); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	if err := migrator.Steps(-1); err != nil {
+	if err := migrator.Steps(-3); err != nil {
 		t.Fatalf("rollback empty worker migration: %v", err)
 	}
 	var removed bool
@@ -182,8 +182,8 @@ func TestPostgresWorkerMKMigration(t *testing.T) {
 		{"delete access", `DELETE FROM worker_mk_access`, "23514"},
 		{"truncate access", `TRUNCATE worker_mk_access`, "0A000"},
 		{"delete lease", `DELETE FROM mk_usage_lease`, "23514"},
-		{"truncate lease", `TRUNCATE mk_usage_lease`, "23514"},
-		{"truncate all history", `TRUNCATE mk_usage_lease, mk_drain_evidence, worker_mk_access, worker_instance`, "23514"},
+		{"truncate lease", `TRUNCATE mk_usage_lease`, "0A000"},
+		{"truncate all history", `TRUNCATE mk_usage_lease, mk_drain_evidence, worker_mk_access, worker_instance, mk_audit_event`, "23514"},
 		{"delete evidence", `DELETE FROM mk_drain_evidence`, "23514"},
 		{"delete MK", `DELETE FROM mk_lifecycle WHERE crypto_environment='prod' AND mk_version=1`, "23503"},
 	}

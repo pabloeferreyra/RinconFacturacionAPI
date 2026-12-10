@@ -17,6 +17,10 @@ type pingerFunc func(context.Context) error
 
 func (f pingerFunc) Ping(ctx context.Context) error { return f(ctx) }
 
+func newTestRouter(db Pinger) http.Handler {
+	return NewRouter(db, func(next http.Handler) http.Handler { return next })
+}
+
 func TestHealthEndpoints(t *testing.T) {
 	const internalError = "internal database credentials"
 	tests := []struct {
@@ -38,7 +42,7 @@ func TestHealthEndpoints(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
 			var waitErr error
-			handler := NewRouter(pingerFunc(func(ctx context.Context) error {
+			handler := newTestRouter(pingerFunc(func(ctx context.Context) error {
 				calls++
 				deadline, ok := ctx.Deadline()
 				if !ok {
@@ -89,7 +93,7 @@ func TestHealthEndpoints(t *testing.T) {
 func TestReadinessWithCanceledContext(t *testing.T) {
 	var pingErr error
 	calls := 0
-	handler := NewRouter(pingerFunc(func(ctx context.Context) error {
+	handler := newTestRouter(pingerFunc(func(ctx context.Context) error {
 		calls++
 		pingErr = ctx.Err()
 		return pingErr
@@ -129,7 +133,7 @@ func TestHeadEndpoints(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
 			var calls atomic.Int32
-			server := httptest.NewServer(NewRouter(pingerFunc(func(context.Context) error {
+			server := httptest.NewServer(newTestRouter(pingerFunc(func(context.Context) error {
 				calls.Add(1)
 				return nil
 			})))
@@ -173,10 +177,11 @@ func TestMethodsAndUnknownRoutes(t *testing.T) {
 		{"readiness method not allowed", http.MethodPost, "/readyz", http.StatusMethodNotAllowed, "GET, HEAD", "Method Not Allowed\n"},
 		{"unknown route", http.MethodGet, "/unknown", http.StatusNotFound, "", "404 page not found\n"},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
-			handler := NewRouter(pingerFunc(func(context.Context) error {
+			handler := newTestRouter(pingerFunc(func(context.Context) error {
 				calls++
 				return nil
 			}))
@@ -193,6 +198,84 @@ func TestMethodsAndUnknownRoutes(t *testing.T) {
 			}
 			if calls != 0 {
 				t.Errorf("unexpected Ping calls = %d", calls)
+			}
+		})
+	}
+}
+
+func TestRouterLeavesHealthPublicAndProtectsOtherPaths(t *testing.T) {
+	var calls atomic.Int32
+	handler := NewRouter(pingerFunc(func(context.Context) error { return nil }), func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+	})
+	for _, path := range []string{"/healthz", "/readyz"} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if recorder.Code != http.StatusOK {
+			t.Errorf("%s status=%d, want 200", path, recorder.Code)
+		}
+
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/private", nil))
+	if recorder.Code != http.StatusUnauthorized || calls.Load() != 1 {
+		t.Errorf("protected path status=%d middleware calls=%d", recorder.Code, calls.Load())
+	}
+}
+
+func TestPrivateRouterIsAlwaysWrapped(t *testing.T) {
+	private := http.NewServeMux()
+	private.HandleFunc("GET /private", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	var calls int
+	handler := newRouter(pingerFunc(func(context.Context) error { return nil }), private, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	private.HandleFunc("GET /added-later", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	tests := []struct {
+		method, path, authorization string
+		status                      int
+		allow                       string
+		middleware                  bool
+	}{
+		{http.MethodGet, "/healthz", "", http.StatusOK, "", false},
+		{http.MethodGet, "/readyz", "", http.StatusOK, "", false},
+		{http.MethodPost, "/healthz", "", http.StatusMethodNotAllowed, "GET, HEAD", false},
+		{http.MethodPost, "/readyz", "", http.StatusMethodNotAllowed, "GET, HEAD", false},
+		{http.MethodGet, "/private", "", http.StatusUnauthorized, "", true},
+		{http.MethodGet, "/added-later", "", http.StatusUnauthorized, "", true},
+		{http.MethodGet, "/private", "valid", http.StatusNoContent, "", true},
+		{http.MethodGet, "/added-later", "valid", http.StatusNoContent, "", true},
+		{http.MethodPost, "/private", "valid", http.StatusMethodNotAllowed, "GET, HEAD", true},
+		{http.MethodGet, "/unknown", "valid", http.StatusNotFound, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path+" "+tt.authorization, func(t *testing.T) {
+			before := calls
+			request := httptest.NewRequest(tt.method, tt.path, nil)
+			if tt.authorization != "" {
+				request.Header.Set("Authorization", tt.authorization)
+			}
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			if recorder.Code != tt.status || recorder.Header().Get("Allow") != tt.allow {
+				t.Errorf("status=%d Allow=%q, want %d %q", recorder.Code, recorder.Header().Get("Allow"), tt.status, tt.allow)
+			}
+			if (calls > before) != tt.middleware {
+				t.Errorf("middleware called=%v, want %v", calls > before, tt.middleware)
 			}
 		})
 	}

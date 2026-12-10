@@ -13,9 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/auth"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/config"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/database"
 	apihttp "github.com/pabloeferreyra/RinconFacturacionAPI/internal/http"
+	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/pepper"
 )
 
 func main() {
@@ -44,20 +46,39 @@ func run() (*slog.Logger, error) {
 	}
 	defer db.Close()
 
+	peppers, err := pepper.Load(ctx, pepper.Options{
+		Dir:           cfg.PepperDir,
+		ActiveVersion: cfg.PepperActiveVersion,
+		Required:      pepperVersionSource{db: db},
+	})
+	if err != nil {
+		return logger, fmt.Errorf("load pepper: %w", err)
+	}
+	logger.Info("pepper loaded", "versions", peppers.Versions(), "active", peppers.ActiveVersion())
+	authenticator := auth.New(auth.NewRepository(db), peppers, logger)
+
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           apihttp.NewRouter(db),
+		Handler:           apihttp.NewRouter(db, authenticator.Middleware),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	listener, err := net.Listen("tcp", cfg.HTTPAddr)
+	listener, err := openListener(cfg.HTTPAddr)
 	if err != nil {
-		return logger, fmt.Errorf("create HTTP listener: %w", err)
+		return logger, err
 	}
 	return logger, serve(ctx, server, listener, 10*time.Second, logger)
+}
+
+func openListener(addr string) (net.Listener, error) {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("create HTTP listener: %w", err)
+	}
+	return listener, nil
 }
 
 func signalContext(signals <-chan os.Signal, stop func()) (context.Context, func()) {

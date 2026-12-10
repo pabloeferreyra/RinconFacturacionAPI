@@ -162,7 +162,7 @@ func startServer(t *testing.T, handler http.Handler, shutdownTimeout time.Durati
 }
 
 func TestServerStartsAndStops(t *testing.T) {
-	_, url, cancel, done, logs := startServer(t, apihttp.NewRouter(nil), time.Second)
+	_, url, cancel, done, logs := startServer(t, apihttp.NewRouter(nil, func(next http.Handler) http.Handler { return next }), time.Second)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(url + "/healthz")
 	if err != nil {
