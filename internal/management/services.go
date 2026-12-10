@@ -66,9 +66,14 @@ func (s *TenantService) DisableTenant(ctx context.Context, actor Actor, tenantID
 		}
 		for _, keyID := range keyIDs {
 			id := keyID
+			key, err := s.keys.Get(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			appID := key.ApplicationID
 			if err := s.audit.Insert(ctx, tx, AuditEvent{
 				EventType: "api_key_revoked", OccurredAt: now, ActorType: "operator",
-				ActorID: actor.ID, TenantID: &tenantIDPtr, APIKeyID: &id, Result: "success",
+				ActorID: actor.ID, TenantID: &tenantIDPtr, ApplicationID: &appID, APIKeyID: &id, Result: "success",
 			}); err != nil {
 				return errors.Join(ErrAudit, err)
 			}

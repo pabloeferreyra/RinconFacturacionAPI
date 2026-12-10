@@ -281,7 +281,6 @@ func TestPostgresManagementLifecycle(t *testing.T) {
 		t.Fatalf("tenant state after enable = %s", tenantState)
 	}
 
-	// No-op does not duplicate success audit.
 	before := countAudit(t, pool, "tenant_enabled")
 	if err := tenantSvc.EnableTenant(ctx, actor, tenantID); err != nil {
 		t.Fatalf("idempotent enable tenant: %v", err)
@@ -290,7 +289,6 @@ func TestPostgresManagementLifecycle(t *testing.T) {
 		t.Fatalf("idempotent enable duplicated audit")
 	}
 
-	// Invalid actor.
 	if _, err := appSvc.CreateApplication(ctx, Actor{Type: "client", ID: actor.ID}, tenantID, CreateApplicationRequest{Name: "bad"}); !errors.Is(err, ErrInvalidActor) {
 		t.Fatalf("invalid actor error = %v, want %v", err, ErrInvalidActor)
 	}
