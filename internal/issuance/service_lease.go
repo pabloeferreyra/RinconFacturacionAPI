@@ -30,27 +30,31 @@ type AcquiredLease struct {
 	OperationFenceGeneration int64
 	CredentialVersion        int64
 	DEKVersion               int64
+	IssuerCUIT               string
+	CbteNumber               *int64
 }
 
 type AcquireLeaseService struct {
-	pool        *pgxpool.Pool
-	operations  *OperationRepository
-	credentials *FiscalCredentialRepository
-	leases      *LeaseRepository
-	attempts    *AttemptRepository
-	audit       *AuditRepository
-	newID       func() (string, error)
+	pool            *pgxpool.Pool
+	operations      *OperationRepository
+	credentials     *FiscalCredentialRepository
+	leases          *LeaseRepository
+	attempts        *AttemptRepository
+	audit           *AuditRepository
+	numberSequences *NumberSequenceRepository
+	newID           func() (string, error)
 }
 
 func NewAcquireLeaseService(pool *pgxpool.Pool) *AcquireLeaseService {
 	return &AcquireLeaseService{
-		pool:        pool,
-		operations:  NewOperationRepository(),
-		credentials: NewFiscalCredentialRepository(),
-		leases:      NewLeaseRepository(),
-		attempts:    NewAttemptRepository(),
-		audit:       NewAuditRepository(),
-		newID:       newOperationUUID,
+		pool:            pool,
+		operations:      NewOperationRepository(),
+		credentials:     NewFiscalCredentialRepository(),
+		leases:          NewLeaseRepository(),
+		attempts:        NewAttemptRepository(),
+		audit:           NewAuditRepository(),
+		numberSequences: NewNumberSequenceRepository(),
+		newID:           newOperationUUID,
 	}
 }
 
@@ -129,6 +133,20 @@ func (s *AcquireLeaseService) AcquireLease(ctx context.Context, command AcquireL
 			return err
 		}
 
+		if command.AttemptKind == AttemptIssuance {
+			if _, err := s.numberSequences.Assign(ctx, tx, AssignNumberRequest{
+				NumberSequenceIdentity: NumberSequenceIdentity{
+					IssuerCUIT:      operation.IssuerCUIT,
+					ARCAEnvironment: operation.ARCAEnvironment,
+					PosNumber:       operation.PosNumber,
+					CbteType:        operation.CbteType,
+				},
+				OperationID: operation.ID,
+			}); err != nil {
+				return err
+			}
+		}
+
 		number, err := s.attempts.NextNumber(ctx, tx, operation.ID)
 		if err != nil {
 			return err
@@ -176,6 +194,8 @@ func (s *AcquireLeaseService) AcquireLease(ctx context.Context, command AcquireL
 			OperationFenceGeneration: fence,
 			CredentialVersion:        credential.Version,
 			DEKVersion:               credential.DEKVersion,
+			IssuerCUIT:               updated.IssuerCUIT,
+			CbteNumber:               updated.CbteNumber,
 		}
 		return nil
 	})

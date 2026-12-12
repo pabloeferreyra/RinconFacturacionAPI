@@ -26,6 +26,35 @@ type LeaseStartedEvent struct {
 	DEKVersion        int64
 }
 
+// systemActorID is the stable identity reserved for the automatic recovery
+// process. mk_audit_event.actor_id has no foreign key.
+const systemActorID = "00000000-0000-4000-8000-000000000001"
+
+// LeaseResolvedEvent records an automatic recovery of an expired lease. The
+// event time comes from PostgreSQL.
+type LeaseResolvedEvent struct {
+	ID                string
+	OperationID       string
+	LeaseID           string
+	WorkerInstanceID  string
+	MKVersion         int64
+	CryptoEnvironment string
+}
+
+func (r *AuditRepository) InsertLeaseResolved(ctx context.Context, tx pgx.Tx, event LeaseResolvedEvent) error {
+	_, err := tx.Exec(ctx, `INSERT INTO mk_audit_event
+		(id, event_type, occurred_at, actor_type, actor_id, crypto_environment,
+		 mk_version, worker_instance_id, lease_id, operation_id, result)
+		VALUES ($1::uuid, 'lease_resolved', clock_timestamp(), 'automated', $2::uuid,
+			$3, $4, $5::uuid, $6::uuid, $7::uuid, 'success')`,
+		event.ID, systemActorID, event.CryptoEnvironment, event.MKVersion,
+		event.WorkerInstanceID, event.LeaseID, event.OperationID)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrAuditEvent, mapPgError(err))
+	}
+	return nil
+}
+
 func (r *AuditRepository) InsertLeaseStarted(ctx context.Context, tx pgx.Tx, event LeaseStartedEvent) error {
 	_, err := tx.Exec(ctx, `INSERT INTO mk_audit_event
 		(id, event_type, occurred_at, actor_type, actor_worker_instance_id,

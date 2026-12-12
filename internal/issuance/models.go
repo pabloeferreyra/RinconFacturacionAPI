@@ -81,11 +81,13 @@ type Operation struct {
 	ApplicationID             string
 	FiscalCredentialID        string
 	ARCAEnvironment           ARCAEnvironment
+	IssuerCUIT                string
 	IdempotencyKey            string
 	RequestHash               []byte
 	RequestPayload            json.RawMessage
 	CbteType                  int
 	PosNumber                 int
+	CbteNumber                *int64
 	IssueDate                 time.Time
 	State                     OperationState
 	FenceGeneration           int64

@@ -98,6 +98,29 @@ func (r *AttemptRepository) Create(ctx context.Context, tx pgx.Tx, attempt Attem
 	return nil
 }
 
+// MarkUncertain finishes the started attempt that holds the recovered lease.
+// The provenance columns are kept. Exactly one started attempt can match,
+// because issuance_attempt_one_active_idx allows one started attempt per
+// operation and the provenance is part of the condition.
+func (r *AttemptRepository) MarkUncertain(ctx context.Context, tx pgx.Tx, operationID, leaseID string, fence int64) (Attempt, error) {
+	attempt, err := scanAttempt(tx.QueryRow(ctx, `UPDATE issuance_attempt
+		SET status = 'uncertain', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE operation_id = $1::uuid AND processing_lease_id = $2::uuid
+		  AND operation_fence_generation = $3 AND status = 'started'
+		RETURNING id::text, operation_id::text, attempt_number, attempt_kind,
+		  status, started_at, finished_at, transport_error_code, transport_error_message,
+		  arca_result_code, arca_result_message, response_hash, timed_out,
+		  processing_lease_id::text, operation_fence_generation, created_at, updated_at`,
+		operationID, leaseID, fence))
+	if errors.Is(err, ErrAttemptNotFound) {
+		return Attempt{}, ErrLeaseNotRecoverable
+	}
+	if err != nil {
+		return Attempt{}, err
+	}
+	return attempt, nil
+}
+
 func (r *AttemptRepository) UpdateResult(ctx context.Context, tx pgx.Tx, attempt Attempt) error {
 	if attempt.Status == AttemptStarted {
 		return ErrInvalidTransition

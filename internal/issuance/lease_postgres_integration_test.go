@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -277,9 +278,21 @@ func TestPostgresAcquireLeaseFenceIncrements(t *testing.T) {
 	if result.Operation.FenceGeneration != 1 {
 		t.Fatalf("first fence = %d; want 1", result.Operation.FenceGeneration)
 	}
+	// The first number stays reserved while the operation is open. Resolving it
+	// lets the next issuance of the same fiscal scope acquire a number.
+	if _, err := pool.Exec(ctx, `UPDATE issuance_attempt
+		SET status = 'arca_authorized', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE operation_id = $1::uuid`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE invoice_operation
+		SET state = 'authorized', processing_lease_id = NULL,
+			processing_fence_generation = NULL, updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, first.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	second := leaseTestOperation(issuanceTestID(4, 53), "lease-fence-2")
-	second.PosNumber = 2
 	second.FenceGeneration = 7
 	createLeaseOperation(t, ctx, pool, second)
 	result, err = service.AcquireLease(ctx, newLeaseCommand(second.ID, AttemptIssuance, worker))
@@ -818,4 +831,1081 @@ func boolToInt(value bool) int {
 		return 1
 	}
 	return 0
+}
+
+func seedHeartbeatScope(t *testing.T, ctx context.Context, pool *pgxpool.Pool) leaseTestWorker {
+	t.Helper()
+	seedLeaseMK(t, ctx, pool, 1, "active", 5)
+	worker := seedLeaseWorker(t, ctx, pool, 1)
+	seedLeaseAccess(t, ctx, pool, worker, 1, "active")
+	seedLeaseWrapper(t, ctx, pool, issuanceTestID(3, 3), 1, 0x01)
+	return worker
+}
+
+func newHeartbeatCommand(acquired AcquiredLease, worker leaseTestWorker) HeartbeatLeaseCommand {
+	return HeartbeatLeaseCommand{
+		OperationID:              acquired.Operation.ID,
+		LeaseID:                  acquired.LeaseID,
+		OperationFenceGeneration: acquired.OperationFenceGeneration,
+		WorkerInstanceID:         worker.InstanceID,
+		WorkerID:                 worker.WorkerID,
+		ProcessEpoch:             worker.ProcessEpoch,
+	}
+}
+
+func acquireHeartbeatLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, operation Operation, worker leaseTestWorker) AcquiredLease {
+	t.Helper()
+	acquired, err := newLeaseTestService(pool).AcquireLease(ctx, newLeaseCommand(operation.ID, AttemptIssuance, worker))
+	if err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	return acquired
+}
+
+type leaseHeartbeatRow struct {
+	HeartbeatAt    time.Time
+	UpdatedAt      time.Time
+	State          string
+	Fence          string
+	OperationFence int64
+}
+
+func readLeaseHeartbeat(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID string) leaseHeartbeatRow {
+	t.Helper()
+	var row leaseHeartbeatRow
+	if err := pool.QueryRow(ctx, `SELECT heartbeat_at, updated_at, state,
+		fence_generation::text, operation_fence_generation
+		FROM mk_usage_lease WHERE id = $1::uuid`, leaseID).Scan(
+		&row.HeartbeatAt, &row.UpdatedAt, &row.State, &row.Fence, &row.OperationFence); err != nil {
+		t.Fatalf("read lease heartbeat: %v", err)
+	}
+	return row
+}
+
+func insertHeartbeatLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID, operationID string, worker leaseTestWorker, operationFence int64, ageSeconds int) {
+	t.Helper()
+	_, err := pool.Exec(ctx, `INSERT INTO mk_usage_lease
+		(id, crypto_environment, mk_version, operation_id, worker_instance_id,
+		 worker_id, process_epoch, fence_generation, operation_fence_generation,
+		 started_at, heartbeat_at, state)
+		VALUES ($1::uuid, $2, 1, $3::uuid, $4::uuid, $5, $6::uuid, 5::numeric, $7,
+			clock_timestamp() - make_interval(secs => $8),
+			clock_timestamp() - make_interval(secs => $9), 'open')`,
+		leaseID, leaseTestCryptoEnvironment, operationID, worker.InstanceID,
+		worker.WorkerID, worker.ProcessEpoch, operationFence, ageSeconds+30, ageSeconds)
+	if err != nil {
+		t.Fatalf("insert heartbeat lease: %v", err)
+	}
+}
+
+func assertLeaseHeartbeatUnchanged(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID string, before leaseHeartbeatRow) {
+	t.Helper()
+	after := readLeaseHeartbeat(t, ctx, pool, leaseID)
+	if !after.HeartbeatAt.Equal(before.HeartbeatAt) || !after.UpdatedAt.Equal(before.UpdatedAt) ||
+		after.State != before.State || after.Fence != before.Fence ||
+		after.OperationFence != before.OperationFence {
+		t.Fatalf("lease changed after a failed heartbeat: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestPostgresHeartbeatLease(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operation := leaseTestOperation(issuanceTestID(4, 80), "heartbeat-success")
+	createLeaseOperation(t, ctx, pool, operation)
+	acquired := acquireHeartbeatLease(t, ctx, pool, operation, worker)
+	before := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID)
+
+	result, err := NewHeartbeatLeaseService(pool).Heartbeat(ctx, newHeartbeatCommand(acquired, worker))
+	if err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if result.OperationID != operation.ID || result.LeaseID != acquired.LeaseID || result.HeartbeatAt.IsZero() {
+		t.Fatalf("unexpected heartbeat result: %+v", result)
+	}
+
+	after := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID)
+	if !after.HeartbeatAt.Equal(result.HeartbeatAt) {
+		t.Fatalf("returned heartbeat = %v; stored = %v", result.HeartbeatAt, after.HeartbeatAt)
+	}
+	if !after.HeartbeatAt.After(before.HeartbeatAt) {
+		t.Fatalf("heartbeat_at did not advance: before=%v after=%v", before.HeartbeatAt, after.HeartbeatAt)
+	}
+	if !after.UpdatedAt.After(before.UpdatedAt) {
+		t.Fatalf("updated_at did not advance: before=%v after=%v", before.UpdatedAt, after.UpdatedAt)
+	}
+	if after.State != "open" || after.Fence != "5" ||
+		after.OperationFence != acquired.OperationFenceGeneration {
+		t.Fatalf("heartbeat changed lease state or fences: %+v", after)
+	}
+
+	row := readLeaseOperation(t, ctx, pool, operation.ID)
+	if row.State != "processing" || row.Fence != acquired.OperationFenceGeneration ||
+		row.LeaseID == nil || *row.LeaseID != acquired.LeaseID ||
+		row.LeaseFence == nil || *row.LeaseFence != acquired.OperationFenceGeneration {
+		t.Fatalf("heartbeat changed the operation: %+v", row)
+	}
+}
+
+func TestPostgresHeartbeatLeaseRejectsInvalidOwnership(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operation := leaseTestOperation(issuanceTestID(4, 81), "heartbeat-reject")
+	other := leaseTestOperation(issuanceTestID(4, 82), "heartbeat-reject-other")
+	createLeaseOperation(t, ctx, pool, operation)
+	createLeaseOperation(t, ctx, pool, other)
+	acquired := acquireHeartbeatLease(t, ctx, pool, operation, worker)
+	before := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID)
+	service := NewHeartbeatLeaseService(pool)
+	command := newHeartbeatCommand(acquired, worker)
+
+	unknownLease := command
+	unknownLease.LeaseID = issuanceTestID(9, 70)
+	_, err := service.Heartbeat(ctx, unknownLease)
+	assertRepoError(t, err, ErrInvalidLease)
+
+	pendingOperation := command
+	pendingOperation.OperationID = other.ID
+	_, err = service.Heartbeat(ctx, pendingOperation)
+	assertRepoError(t, err, ErrInvalidLease)
+
+	foreignLease := command
+	foreignLease.OperationID = other.ID
+	foreignLease.OperationFenceGeneration = 1
+	_, err = service.Heartbeat(ctx, foreignLease)
+	assertRepoError(t, err, ErrInvalidLease)
+
+	otherWorker := command
+	otherWorker.WorkerID = "other-worker"
+	_, err = service.Heartbeat(ctx, otherWorker)
+	assertRepoError(t, err, ErrInvalidLease)
+
+	otherInstance := command
+	otherInstance.WorkerInstanceID = issuanceTestID(7, 9)
+	_, err = service.Heartbeat(ctx, otherInstance)
+	assertRepoError(t, err, ErrInvalidLease)
+
+	otherEpoch := command
+	otherEpoch.ProcessEpoch = issuanceTestID(8, 9)
+	_, err = service.Heartbeat(ctx, otherEpoch)
+	assertRepoError(t, err, ErrInvalidLease)
+
+	staleFence := command
+	staleFence.OperationFenceGeneration = acquired.OperationFenceGeneration + 1
+	_, err = service.Heartbeat(ctx, staleFence)
+	assertRepoError(t, err, ErrStaleFencing)
+
+	zeroFence := command
+	zeroFence.OperationFenceGeneration = 0
+	_, err = service.Heartbeat(ctx, zeroFence)
+	assertRepoError(t, err, ErrStaleFencing)
+
+	invalidIdentity := command
+	invalidIdentity.OperationID = "bad"
+	_, err = service.Heartbeat(ctx, invalidIdentity)
+	assertRepoError(t, err, ErrValidation)
+
+	missingWorker := command
+	missingWorker.WorkerID = "  "
+	_, err = service.Heartbeat(ctx, missingWorker)
+	assertRepoError(t, err, ErrInvalidWorker)
+
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, acquired.LeaseID, before)
+	if row := readLeaseOperation(t, ctx, pool, operation.ID); row.State != "processing" ||
+		row.Fence != acquired.OperationFenceGeneration || row.LeaseID == nil ||
+		*row.LeaseID != acquired.LeaseID {
+		t.Fatalf("rejected heartbeats changed the operation: %+v", row)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE mk_usage_lease
+		SET state = 'aborted', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, acquired.LeaseID); err != nil {
+		t.Fatal(err)
+	}
+	closed := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID)
+	_, err = service.Heartbeat(ctx, command)
+	assertRepoError(t, err, ErrInvalidLease)
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, acquired.LeaseID, closed)
+}
+
+func TestPostgresHeartbeatLeaseRejectsExpired(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operation := leaseTestOperation(issuanceTestID(4, 83), "heartbeat-expired")
+	fence := int64(1)
+	leaseID := issuanceTestID(9, 50)
+	operation.State = OperationProcessing
+	operation.FenceGeneration = fence
+	operation.ProcessingLeaseID = &leaseID
+	operation.ProcessingFenceGeneration = &fence
+	insertHeartbeatLease(t, ctx, pool, leaseID, operation.ID, worker, fence, 31)
+	createLeaseOperation(t, ctx, pool, operation)
+	before := readLeaseHeartbeat(t, ctx, pool, leaseID)
+
+	result, err := NewHeartbeatLeaseService(pool).Heartbeat(ctx, HeartbeatLeaseCommand{
+		OperationID:              operation.ID,
+		LeaseID:                  leaseID,
+		OperationFenceGeneration: fence,
+		WorkerInstanceID:         worker.InstanceID,
+		WorkerID:                 worker.WorkerID,
+		ProcessEpoch:             worker.ProcessEpoch,
+	})
+	assertRepoError(t, err, ErrLeaseExpired)
+	if !result.HeartbeatAt.IsZero() {
+		t.Fatalf("expired heartbeat returned a timestamp: %+v", result)
+	}
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, leaseID, before)
+	if row := readLeaseOperation(t, ctx, pool, operation.ID); row.State != "processing" || row.Fence != fence {
+		t.Fatalf("expired heartbeat changed the operation: %+v", row)
+	}
+}
+
+func TestPostgresHeartbeatLeaseRejectsRecovered(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operation := leaseTestOperation(issuanceTestID(4, 84), "heartbeat-recovered")
+	createLeaseOperation(t, ctx, pool, operation)
+	acquired := acquireHeartbeatLease(t, ctx, pool, operation, worker)
+
+	tx := beginTestTx(t, ctx, pool)
+	if _, err := tx.Exec(ctx, `SELECT id FROM invoice_operation WHERE id = $1::uuid FOR UPDATE`, operation.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE mk_usage_lease
+		SET state = 'aborted', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, acquired.LeaseID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE invoice_operation
+		SET state = 'uncertain', processing_lease_id = NULL,
+			processing_fence_generation = NULL, updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, operation.ID); err != nil {
+		t.Fatal(err)
+	}
+	commitTestTx(t, ctx, tx)
+
+	before := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID)
+	_, err := NewHeartbeatLeaseService(pool).Heartbeat(ctx, newHeartbeatCommand(acquired, worker))
+	assertRepoError(t, err, ErrInvalidLease)
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, acquired.LeaseID, before)
+
+	row := readLeaseOperation(t, ctx, pool, operation.ID)
+	if row.State != "uncertain" || row.LeaseID != nil || row.LeaseFence != nil {
+		t.Fatalf("recovered operation changed again: %+v", row)
+	}
+}
+
+func TestPostgresHeartbeatLeaseConcurrent(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operation := leaseTestOperation(issuanceTestID(4, 85), "heartbeat-concurrent")
+	createLeaseOperation(t, ctx, pool, operation)
+	acquired := acquireHeartbeatLease(t, ctx, pool, operation, worker)
+	service := NewHeartbeatLeaseService(pool)
+
+	const count = 3
+	results := make([]LeaseHeartbeat, count)
+	errs := make([]error, count)
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			results[index], errs[index] = service.Heartbeat(ctx, newHeartbeatCommand(acquired, worker))
+		}(i)
+	}
+	wg.Wait()
+
+	var latest time.Time
+	for i := range results {
+		if errs[i] != nil {
+			t.Fatalf("concurrent heartbeat %d: %v", i, errs[i])
+		}
+		if results[i].HeartbeatAt.After(latest) {
+			latest = results[i].HeartbeatAt
+		}
+	}
+	after := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID)
+	if !after.HeartbeatAt.Equal(latest) {
+		t.Fatalf("stored heartbeat = %v; latest returned = %v", after.HeartbeatAt, latest)
+	}
+	if after.State != "open" || after.Fence != "5" ||
+		after.OperationFence != acquired.OperationFenceGeneration {
+		t.Fatalf("concurrent heartbeats changed lease state or fences: %+v", after)
+	}
+	if row := readLeaseOperation(t, ctx, pool, operation.ID); row.State != "processing" ||
+		row.Fence != acquired.OperationFenceGeneration {
+		t.Fatalf("concurrent heartbeats changed the operation: %+v", row)
+	}
+}
+
+func TestPostgresHeartbeatLeaseSerializesWithRecovery(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operation := leaseTestOperation(issuanceTestID(4, 86), "heartbeat-recovery-race")
+	createLeaseOperation(t, ctx, pool, operation)
+	acquired := acquireHeartbeatLease(t, ctx, pool, operation, worker)
+
+	var wg sync.WaitGroup
+	var heartbeatErr, recoveryErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, heartbeatErr = NewHeartbeatLeaseService(pool).Heartbeat(ctx, newHeartbeatCommand(acquired, worker))
+	}()
+	go func() {
+		defer wg.Done()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			recoveryErr = err
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT id FROM invoice_operation WHERE id = $1::uuid FOR UPDATE`, operation.ID); err != nil {
+			recoveryErr = err
+			return
+		}
+		if _, err := tx.Exec(ctx, `UPDATE mk_usage_lease
+			SET state = 'aborted', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+			WHERE id = $1::uuid`, acquired.LeaseID); err != nil {
+			recoveryErr = err
+			return
+		}
+		if _, err := tx.Exec(ctx, `UPDATE invoice_operation
+			SET state = 'uncertain', processing_lease_id = NULL,
+				processing_fence_generation = NULL, updated_at = clock_timestamp()
+			WHERE id = $1::uuid`, operation.ID); err != nil {
+			recoveryErr = err
+			return
+		}
+		recoveryErr = tx.Commit(ctx)
+	}()
+	wg.Wait()
+
+	if recoveryErr != nil {
+		t.Fatalf("simulated recovery: %v", recoveryErr)
+	}
+	if heartbeatErr != nil && !errors.Is(heartbeatErr, ErrInvalidLease) {
+		t.Fatalf("unexpected heartbeat error during recovery: %v", heartbeatErr)
+	}
+	row := readLeaseOperation(t, ctx, pool, operation.ID)
+	if row.State != "uncertain" || row.LeaseID != nil || row.LeaseFence != nil {
+		t.Fatalf("operation is inconsistent after the race: %+v", row)
+	}
+	if lease := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID); lease.State != "aborted" {
+		t.Fatalf("lease is inconsistent after the race: %+v", lease)
+	}
+}
+
+func TestPostgresListExpiredLeases(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	repo := NewLeaseRepository()
+	expiredNewer := issuanceTestID(9, 80)
+	expiredOlder := issuanceTestID(9, 81)
+	valid := issuanceTestID(9, 82)
+	abortedID := issuanceTestID(9, 83)
+	stalledID := issuanceTestID(9, 84)
+	insertHeartbeatLease(t, ctx, pool, expiredNewer, issuanceTestID(4, 90), worker, 1, 31)
+	insertHeartbeatLease(t, ctx, pool, expiredOlder, issuanceTestID(4, 91), worker, 1, 45)
+	insertHeartbeatLease(t, ctx, pool, valid, issuanceTestID(4, 92), worker, 1, 20)
+	insertHeartbeatLease(t, ctx, pool, abortedID, issuanceTestID(4, 93), worker, 1, 31)
+	insertHeartbeatLease(t, ctx, pool, stalledID, issuanceTestID(4, 94), worker, 1, 31)
+	if _, err := pool.Exec(ctx, `UPDATE mk_usage_lease
+		SET state = 'aborted', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, abortedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE mk_usage_lease
+		SET state = 'stalled', stalled_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, stalledID); err != nil {
+		t.Fatal(err)
+	}
+
+	before := make(map[string]leaseHeartbeatRow)
+	for _, id := range []string{expiredNewer, expiredOlder, valid, abortedID, stalledID} {
+		before[id] = readLeaseHeartbeat(t, ctx, pool, id)
+	}
+
+	leases, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+	if err != nil {
+		t.Fatalf("list expired leases: %v", err)
+	}
+	if len(leases) != 2 {
+		t.Fatalf("expired leases = %d; want 2: %+v", len(leases), leases)
+	}
+	if leases[0].ID != expiredOlder || leases[1].ID != expiredNewer {
+		t.Fatalf("unexpected order: %s, %s", leases[0].ID, leases[1].ID)
+	}
+	got := leases[1]
+	if got.OperationID != issuanceTestID(4, 90) ||
+		got.WorkerInstanceID != worker.InstanceID || got.WorkerID != worker.WorkerID ||
+		got.ProcessEpoch != worker.ProcessEpoch ||
+		got.CryptoEnvironment != leaseTestCryptoEnvironment || got.MKVersion != 1 ||
+		got.OperationFenceGeneration != 1 || got.HeartbeatAt.IsZero() {
+		t.Fatalf("unexpected expired lease fields: %+v", got)
+	}
+
+	tx := beginTestTx(t, ctx, pool)
+	inTx, err := repo.ListExpired(ctx, tx, ExpiredLeaseRequest{Limit: 100})
+	if err != nil {
+		t.Fatalf("list expired leases in tx: %v", err)
+	}
+	if len(inTx) != 2 {
+		t.Fatalf("expired leases in tx = %d; want 2", len(inTx))
+	}
+	rollbackTestTx(t, ctx, tx)
+
+	for id, snapshot := range before {
+		assertLeaseHeartbeatUnchanged(t, ctx, pool, id, snapshot)
+	}
+}
+
+func TestPostgresListExpiredLeasesPagination(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	repo := NewLeaseRepository()
+
+	ids := make([]string, 5)
+	for i := 0; i < len(ids); i++ {
+		ids[i] = issuanceTestID(9, 90+i)
+		insertHeartbeatLease(t, ctx, pool, ids[i], issuanceTestID(4, 100+i), worker, 1, 31+i)
+	}
+
+	var all []ExpiredLease
+	var cursor *ExpiredLeaseCursor
+	for page := 0; ; page++ {
+		if page > 10 {
+			t.Fatal("pagination did not finish")
+		}
+		result, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 2, Cursor: cursor})
+		if err != nil {
+			t.Fatalf("list page %d: %v", page, err)
+		}
+		all = append(all, result...)
+		if len(result) < 2 {
+			break
+		}
+		last := result[len(result)-1]
+		cursor = &ExpiredLeaseCursor{HeartbeatAt: last.HeartbeatAt, LeaseID: last.ID}
+	}
+	if len(all) != len(ids) {
+		t.Fatalf("paged leases = %d; want %d", len(all), len(ids))
+	}
+	seen := make(map[string]bool)
+	for i, lease := range all {
+		if seen[lease.ID] {
+			t.Fatalf("duplicate lease %s on page traversal", lease.ID)
+		}
+		seen[lease.ID] = true
+		want := ids[len(ids)-1-i]
+		if lease.ID != want {
+			t.Fatalf("lease %d = %s; want %s", i, lease.ID, want)
+		}
+	}
+
+	full, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full) != len(all) {
+		t.Fatalf("full list = %d; paged = %d", len(full), len(all))
+	}
+	for i := range full {
+		if full[i].ID != all[i].ID || !full[i].HeartbeatAt.Equal(all[i].HeartbeatAt) {
+			t.Fatalf("unstable order at %d: full=%s paged=%s", i, full[i].ID, all[i].ID)
+		}
+	}
+
+	limited, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(limited) != 3 {
+		t.Fatalf("limited leases = %d; want 3", len(limited))
+	}
+}
+
+func TestPostgresListExpiredLeasesStableOrder(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	repo := NewLeaseRepository()
+
+	first := issuanceTestID(9, 95)
+	second := issuanceTestID(9, 96)
+	for _, fixture := range []struct {
+		leaseID string
+		opID    string
+	}{{second, issuanceTestID(4, 110)}, {first, issuanceTestID(4, 111)}} {
+		if _, err := pool.Exec(ctx, `INSERT INTO mk_usage_lease
+			(id, crypto_environment, mk_version, operation_id, worker_instance_id,
+			 worker_id, process_epoch, fence_generation, operation_fence_generation,
+			 started_at, heartbeat_at, state)
+			VALUES ($1::uuid, $2, 1, $3::uuid, $4::uuid, $5, $6::uuid, 5::numeric, 1,
+				TIMESTAMPTZ '2020-01-01 00:00:00+00' - interval '1 minute',
+				TIMESTAMPTZ '2020-01-01 00:00:00+00', 'open')`,
+			fixture.leaseID, leaseTestCryptoEnvironment, fixture.opID,
+			worker.InstanceID, worker.WorkerID, worker.ProcessEpoch); err != nil {
+			t.Fatalf("insert tie fixture: %v", err)
+		}
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		leases, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leases) != 2 {
+			t.Fatalf("leases = %d; want 2", len(leases))
+		}
+		if leases[0].ID != first || leases[1].ID != second {
+			t.Fatalf("tie order = %s, %s; want %s, %s", leases[0].ID, leases[1].ID, first, second)
+		}
+	}
+}
+
+func TestPostgresListExpiredLeasesConcurrent(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	repo := NewLeaseRepository()
+	leaseIDs := []string{issuanceTestID(9, 97), issuanceTestID(9, 98)}
+	for i, id := range leaseIDs {
+		insertHeartbeatLease(t, ctx, pool, id, issuanceTestID(4, 120+i), worker, 1, 31)
+	}
+
+	const watchers = 3
+	results := make([][]ExpiredLease, watchers)
+	errs := make([]error, watchers)
+	var wg sync.WaitGroup
+	for i := 0; i < watchers; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			results[index], errs[index] = repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+		}(i)
+	}
+	wg.Wait()
+
+	for i := range results {
+		if errs[i] != nil {
+			t.Fatalf("watcher %d: %v", i, errs[i])
+		}
+		if len(results[i]) != len(leaseIDs) {
+			t.Fatalf("watcher %d returned %d leases; want %d", i, len(results[i]), len(leaseIDs))
+		}
+		for j, lease := range results[i] {
+			if lease.ID != results[0][j].ID {
+				t.Fatalf("watcher %d diverged at %d", i, j)
+			}
+		}
+	}
+}
+
+func TestPostgresListExpiredLeasesWithConcurrentHeartbeat(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operation := leaseTestOperation(issuanceTestID(4, 130), "watchdog-heartbeat")
+	createLeaseOperation(t, ctx, pool, operation)
+	acquired := acquireHeartbeatLease(t, ctx, pool, operation, worker)
+	repo := NewLeaseRepository()
+
+	var wg sync.WaitGroup
+	var heartbeatErr, detectionErr error
+	var detected []ExpiredLease
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, heartbeatErr = NewHeartbeatLeaseService(pool).Heartbeat(ctx, newHeartbeatCommand(acquired, worker))
+	}()
+	go func() {
+		defer wg.Done()
+		detected, detectionErr = repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+	}()
+	wg.Wait()
+
+	if heartbeatErr != nil {
+		t.Fatalf("heartbeat: %v", heartbeatErr)
+	}
+	if detectionErr != nil {
+		t.Fatalf("detection: %v", detectionErr)
+	}
+	if len(detected) != 0 {
+		t.Fatalf("fresh lease was reported as expired: %+v", detected)
+	}
+	after, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 0 {
+		t.Fatalf("renewed lease is still a candidate: %+v", after)
+	}
+	if row := readLeaseHeartbeat(t, ctx, pool, acquired.LeaseID); row.State != "open" {
+		t.Fatalf("heartbeat race changed the lease: %+v", row)
+	}
+}
+
+func TestPostgresListExpiredLeasesResultBecomesStale(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	repo := NewLeaseRepository()
+	leaseID := issuanceTestID(9, 99)
+	insertHeartbeatLease(t, ctx, pool, leaseID, issuanceTestID(4, 140), worker, 1, 31)
+
+	detected, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detected) != 1 || detected[0].ID != leaseID {
+		t.Fatalf("unexpected detection: %+v", detected)
+	}
+
+	// Simulate a committed renewal, like the one a heartbeat produces.
+	if _, err := pool.Exec(ctx, `UPDATE mk_usage_lease
+		SET heartbeat_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, leaseID); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 0 {
+		t.Fatalf("renewed lease is still a candidate: %+v", stale)
+	}
+}
+
+func TestPostgresListExpiredLeasesValidation(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	repo := NewLeaseRepository()
+
+	requests := []ExpiredLeaseRequest{
+		{Limit: 0},
+		{Limit: -1},
+		{Limit: 101},
+		{Limit: 10, Cursor: &ExpiredLeaseCursor{HeartbeatAt: time.Now(), LeaseID: "bad"}},
+		{Limit: 10, Cursor: &ExpiredLeaseCursor{LeaseID: issuanceTestID(9, 99)}},
+	}
+	for _, request := range requests {
+		_, err := repo.ListExpired(ctx, pool, request)
+		assertRepoError(t, err, ErrValidation)
+	}
+
+	leases, err := repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leases == nil || len(leases) != 0 {
+		t.Fatalf("empty result = %#v; want an initialized empty slice", leases)
+	}
+	leases, err = repo.ListExpired(ctx, pool, ExpiredLeaseRequest{Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leases == nil || len(leases) != 0 {
+		t.Fatalf("empty result = %#v; want an initialized empty slice", leases)
+	}
+}
+
+func seedRecoverableLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, worker leaseTestWorker,
+	operationID, leaseID, attemptID, key string, ageSeconds int) {
+	t.Helper()
+	fence := int64(1)
+	operation := leaseTestOperation(operationID, key)
+	operation.State = OperationProcessing
+	operation.FenceGeneration = fence
+	operation.ProcessingLeaseID = &leaseID
+	operation.ProcessingFenceGeneration = &fence
+	insertHeartbeatLease(t, ctx, pool, leaseID, operationID, worker, fence, ageSeconds)
+	createLeaseOperation(t, ctx, pool, operation)
+	attempt := newTestAttempt(attemptID, operationID, 1)
+	attempt.ProcessingLeaseID = &leaseID
+	attempt.OperationFenceGeneration = &fence
+	createTestAttempt(t, ctx, pool, NewAttemptRepository(), attempt)
+}
+
+func newRecoveryCommand(operationID, leaseID string, worker leaseTestWorker) RecoverLeaseCommand {
+	return RecoverLeaseCommand{
+		OperationID:              operationID,
+		LeaseID:                  leaseID,
+		OperationFenceGeneration: 1,
+		WorkerInstanceID:         worker.InstanceID,
+		WorkerID:                 worker.WorkerID,
+		ProcessEpoch:             worker.ProcessEpoch,
+	}
+}
+
+func readLeaseResolvedEvents(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID string) int {
+	t.Helper()
+	return leaseCount(t, ctx, pool,
+		`SELECT count(*) FROM mk_audit_event WHERE lease_id = $1::uuid AND event_type = 'lease_resolved'`,
+		leaseID)
+}
+
+func TestPostgresRecoverLease(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 150)
+	leaseID := issuanceTestID(9, 150)
+	attemptID := issuanceTestID(5, 150)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, attemptID, "recovery-success", 31)
+	before := readLeaseHeartbeat(t, ctx, pool, leaseID)
+
+	result, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+	if err != nil {
+		t.Fatalf("recover lease: %v", err)
+	}
+	if result.Operation.ID != operationID || result.Operation.State != OperationUncertain ||
+		result.Operation.FenceGeneration != 1 || result.Operation.ProcessingLeaseID != nil ||
+		result.Operation.ProcessingFenceGeneration != nil {
+		t.Fatalf("unexpected recovered operation: %+v", result.Operation)
+	}
+	if result.Attempt.Status != AttemptUncertain || result.Attempt.FinishedAt == nil ||
+		result.Attempt.ProcessingLeaseID == nil || *result.Attempt.ProcessingLeaseID != leaseID ||
+		result.Attempt.OperationFenceGeneration == nil || *result.Attempt.OperationFenceGeneration != 1 {
+		t.Fatalf("unexpected recovered attempt: %+v", result.Attempt)
+	}
+	if result.Lease.ID != leaseID || result.Lease.OperationID != operationID ||
+		result.Lease.State != "aborted" || result.Lease.FinishedAt.IsZero() ||
+		!result.Lease.HeartbeatAt.Equal(before.HeartbeatAt) ||
+		result.Lease.CryptoEnvironment != leaseTestCryptoEnvironment || result.Lease.MKVersion != 1 {
+		t.Fatalf("unexpected recovered lease: %+v", result.Lease)
+	}
+
+	row := readLeaseOperation(t, ctx, pool, operationID)
+	if row.State != "uncertain" || row.Fence != 1 || row.LeaseID != nil || row.LeaseFence != nil {
+		t.Fatalf("unexpected stored operation: %+v", row)
+	}
+	after := readLeaseHeartbeat(t, ctx, pool, leaseID)
+	if after.State != "aborted" || !after.HeartbeatAt.Equal(before.HeartbeatAt) ||
+		!after.UpdatedAt.After(before.UpdatedAt) || after.Fence != "5" || after.OperationFence != 1 {
+		t.Fatalf("unexpected stored lease: %+v", after)
+	}
+	storedAttempt, err := readStoredAttempt(t, ctx, pool, operationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedAttempt.Status != AttemptUncertain || storedAttempt.FinishedAt == nil ||
+		storedAttempt.ProcessingLeaseID == nil || *storedAttempt.ProcessingLeaseID != leaseID ||
+		storedAttempt.OperationFenceGeneration == nil || *storedAttempt.OperationFenceGeneration != 1 {
+		t.Fatalf("unexpected stored attempt: %+v", storedAttempt)
+	}
+
+	var eventType, actorType, actorID, environment, resultValue string
+	var workerInstanceID, leaseRef, operationRef string
+	var mkVersion int64
+	var actorWorker, credentialID, dekVersion *string
+	if err := pool.QueryRow(ctx, `SELECT event_type, actor_type, actor_id::text,
+		actor_worker_instance_id::text, crypto_environment, mk_version,
+		worker_instance_id::text, lease_id::text, operation_id::text, result,
+		credential_id::text, dek_version::text
+		FROM mk_audit_event WHERE lease_id = $1::uuid AND event_type = 'lease_resolved'`,
+		leaseID).Scan(&eventType, &actorType, &actorID, &actorWorker, &environment, &mkVersion,
+		&workerInstanceID, &leaseRef, &operationRef, &resultValue, &credentialID, &dekVersion); err != nil {
+		t.Fatalf("read resolved audit event: %v", err)
+	}
+	if eventType != "lease_resolved" || actorType != "automated" ||
+		actorID != "00000000-0000-4000-8000-000000000001" || actorWorker != nil ||
+		environment != leaseTestCryptoEnvironment || mkVersion != 1 ||
+		workerInstanceID != worker.InstanceID || leaseRef != leaseID || operationRef != operationID ||
+		resultValue != "success" || credentialID != nil || dekVersion != nil {
+		t.Fatalf("unexpected audit event: type=%s actor=%s/%s env=%s mk=%d worker=%s lease=%s op=%s result=%s cred=%v dek=%v",
+			eventType, actorType, actorID, environment, mkVersion, workerInstanceID, leaseRef,
+			operationRef, resultValue, credentialID, dekVersion)
+	}
+	if count := readLeaseResolvedEvents(t, ctx, pool, leaseID); count != 1 {
+		t.Fatalf("lease_resolved events = %d; want 1", count)
+	}
+
+	_, err = NewHeartbeatLeaseService(pool).Heartbeat(ctx, HeartbeatLeaseCommand{
+		OperationID: operationID, LeaseID: leaseID, OperationFenceGeneration: 1,
+		WorkerInstanceID: worker.InstanceID, WorkerID: worker.WorkerID,
+		ProcessEpoch: worker.ProcessEpoch,
+	})
+	assertRepoError(t, err, ErrInvalidLease)
+}
+
+func TestPostgresRecoverLeaseRejectsRenewed(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 151)
+	leaseID := issuanceTestID(9, 151)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 151), "recovery-renewed", 20)
+	before := readLeaseHeartbeat(t, ctx, pool, leaseID)
+
+	_, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+	assertRepoError(t, err, ErrLeaseNotRecoverable)
+
+	row := readLeaseOperation(t, ctx, pool, operationID)
+	if row.State != "processing" || row.LeaseID == nil || *row.LeaseID != leaseID {
+		t.Fatalf("rejected recovery changed the operation: %+v", row)
+	}
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, leaseID, before)
+	if count := readLeaseResolvedEvents(t, ctx, pool, leaseID); count != 0 {
+		t.Fatalf("lease_resolved events = %d; want 0", count)
+	}
+}
+
+func TestPostgresRecoverLeaseRejectsResolvedLease(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 152)
+	leaseID := issuanceTestID(9, 152)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 152), "recovery-resolved", 31)
+	if _, err := pool.Exec(ctx, `UPDATE mk_usage_lease
+		SET state = 'aborted', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, leaseID); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+	assertRepoError(t, err, ErrLeaseNotRecoverable)
+	if row := readLeaseOperation(t, ctx, pool, operationID); row.State != "processing" {
+		t.Fatalf("rejected recovery changed the operation: %+v", row)
+	}
+	if count := readLeaseResolvedEvents(t, ctx, pool, leaseID); count != 0 {
+		t.Fatalf("lease_resolved events = %d; want 0", count)
+	}
+}
+
+func TestPostgresRecoverLeaseRejectsNonProcessingOperation(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 153)
+	leaseID := issuanceTestID(9, 153)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 153), "recovery-not-processing", 31)
+	if _, err := pool.Exec(ctx, `UPDATE invoice_operation
+		SET state = 'uncertain', processing_lease_id = NULL,
+			processing_fence_generation = NULL, updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, operationID); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+	assertRepoError(t, err, ErrLeaseNotRecoverable)
+	if lease := readLeaseHeartbeat(t, ctx, pool, leaseID); lease.State != "open" {
+		t.Fatalf("rejected recovery changed the lease: %+v", lease)
+	}
+}
+
+func TestPostgresRecoverLeaseRejectsFinishedAttempt(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 154)
+	leaseID := issuanceTestID(9, 154)
+	attemptID := issuanceTestID(5, 154)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, attemptID, "recovery-attempt", 31)
+	if _, err := pool.Exec(ctx, `UPDATE issuance_attempt
+		SET status = 'uncertain', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid`, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	before := readLeaseHeartbeat(t, ctx, pool, leaseID)
+
+	_, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+	assertRepoError(t, err, ErrLeaseNotRecoverable)
+	if row := readLeaseOperation(t, ctx, pool, operationID); row.State != "processing" {
+		t.Fatalf("rejected recovery changed the operation: %+v", row)
+	}
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, leaseID, before)
+	if count := readLeaseResolvedEvents(t, ctx, pool, leaseID); count != 0 {
+		t.Fatalf("lease_resolved events = %d; want 0", count)
+	}
+}
+
+func TestPostgresRecoverLeaseRejectsInconsistentFence(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 155)
+	leaseID := issuanceTestID(9, 155)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 155), "recovery-fence", 31)
+	before := readLeaseHeartbeat(t, ctx, pool, leaseID)
+
+	command := newRecoveryCommand(operationID, leaseID, worker)
+	command.OperationFenceGeneration = 2
+	_, err := NewRecoverLeaseService(pool).RecoverLease(ctx, command)
+	assertRepoError(t, err, ErrLeaseNotRecoverable)
+
+	if row := readLeaseOperation(t, ctx, pool, operationID); row.State != "processing" || row.Fence != 1 {
+		t.Fatalf("rejected recovery changed the operation: %+v", row)
+	}
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, leaseID, before)
+}
+
+func TestPostgresRecoverLeaseRollsBackOnAuditFailure(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 156)
+	leaseID := issuanceTestID(9, 156)
+	attemptID := issuanceTestID(5, 156)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, attemptID, "recovery-audit-failure", 31)
+	before := readLeaseHeartbeat(t, ctx, pool, leaseID)
+
+	fixedID := issuanceTestID(9, 157)
+	if _, err := pool.Exec(ctx, `INSERT INTO mk_audit_event
+		(id, event_type, occurred_at, actor_type, actor_id, crypto_environment, mk_version, result)
+		VALUES ($1::uuid, 'mk_created', now(), 'automated', $2::uuid, $3, 1, 'success')`,
+		fixedID, "00000000-0000-4000-8000-000000000002", leaseTestCryptoEnvironment); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewRecoverLeaseService(pool)
+	service.newID = func() (string, error) { return fixedID, nil }
+	_, err := service.RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+	assertRepoError(t, err, ErrAuditEvent)
+
+	if row := readLeaseOperation(t, ctx, pool, operationID); row.State != "processing" ||
+		row.LeaseID == nil || *row.LeaseID != leaseID {
+		t.Fatalf("rollback did not restore the operation: %+v", row)
+	}
+	assertLeaseHeartbeatUnchanged(t, ctx, pool, leaseID, before)
+	attempt, err := readStoredAttempt(t, ctx, pool, operationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempt.Status != AttemptStarted {
+		t.Fatalf("rollback did not restore the attempt: %+v", attempt)
+	}
+	if count := readLeaseResolvedEvents(t, ctx, pool, leaseID); count != 0 {
+		t.Fatalf("lease_resolved events = %d; want 0", count)
+	}
+}
+
+func TestPostgresRecoverLeaseConcurrent(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 158)
+	leaseID := issuanceTestID(9, 158)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 158), "recovery-concurrent", 31)
+
+	service := NewRecoverLeaseService(pool)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			_, errs[index] = service.RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+		}(i)
+	}
+	wg.Wait()
+
+	succeeded := 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			succeeded++
+		case errors.Is(err, ErrLeaseNotRecoverable):
+		default:
+			t.Fatalf("unexpected concurrent recovery error: %v", err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("successful recoveries = %d; want 1", succeeded)
+	}
+	if count := readLeaseResolvedEvents(t, ctx, pool, leaseID); count != 1 {
+		t.Fatalf("lease_resolved events = %d; want 1", count)
+	}
+	if row := readLeaseOperation(t, ctx, pool, operationID); row.State != "uncertain" || row.LeaseID != nil {
+		t.Fatalf("operation is inconsistent: %+v", row)
+	}
+	if lease := readLeaseHeartbeat(t, ctx, pool, leaseID); lease.State != "aborted" {
+		t.Fatalf("lease is inconsistent: %+v", lease)
+	}
+}
+
+func TestPostgresRecoverLeaseConcurrentHeartbeat(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 159)
+	leaseID := issuanceTestID(9, 159)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 159), "recovery-heartbeat-race", 31)
+
+	var wg sync.WaitGroup
+	var heartbeatErr, recoveryErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, heartbeatErr = NewHeartbeatLeaseService(pool).Heartbeat(ctx, HeartbeatLeaseCommand{
+			OperationID: operationID, LeaseID: leaseID, OperationFenceGeneration: 1,
+			WorkerInstanceID: worker.InstanceID, WorkerID: worker.WorkerID,
+			ProcessEpoch: worker.ProcessEpoch,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, recoveryErr = NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker))
+	}()
+	wg.Wait()
+
+	if recoveryErr != nil {
+		t.Fatalf("recovery: %v", recoveryErr)
+	}
+	if heartbeatErr == nil || (!errors.Is(heartbeatErr, ErrLeaseExpired) && !errors.Is(heartbeatErr, ErrInvalidLease)) {
+		t.Fatalf("unexpected heartbeat error: %v", heartbeatErr)
+	}
+	if row := readLeaseOperation(t, ctx, pool, operationID); row.State != "uncertain" || row.LeaseID != nil {
+		t.Fatalf("operation is inconsistent: %+v", row)
+	}
+	if lease := readLeaseHeartbeat(t, ctx, pool, leaseID); lease.State != "aborted" {
+		t.Fatalf("lease is inconsistent: %+v", lease)
+	}
+	if count := readLeaseResolvedEvents(t, ctx, pool, leaseID); count != 1 {
+		t.Fatalf("lease_resolved events = %d; want 1", count)
+	}
+}
+
+func TestPostgresRecoverLeaseAllowsReconciliation(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 160)
+	leaseID := issuanceTestID(9, 160)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 160), "recovery-reconciliation", 31)
+	if _, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker)); err != nil {
+		t.Fatalf("recover lease: %v", err)
+	}
+
+	acquired, err := NewAcquireLeaseService(pool).AcquireLease(ctx, AcquireLeaseCommand{
+		OperationID: operationID, AttemptKind: AttemptReconciliation,
+		WorkerInstanceID: worker.InstanceID, WorkerID: worker.WorkerID,
+		ProcessEpoch: worker.ProcessEpoch,
+	})
+	if err != nil {
+		t.Fatalf("reconciliation lease: %v", err)
+	}
+	if acquired.Operation.State != OperationProcessing || acquired.Operation.FenceGeneration != 2 ||
+		acquired.OperationFenceGeneration != 2 || acquired.Attempt.AttemptNumber != 2 ||
+		acquired.Attempt.AttemptKind != AttemptReconciliation || acquired.LeaseID == leaseID {
+		t.Fatalf("unexpected reconciliation result: %+v", acquired)
+	}
+}
+
+func TestPostgresRecoverLeaseRejectsIssuanceAndFreesWorker(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 161)
+	leaseID := issuanceTestID(9, 161)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 161), "recovery-issuance", 31)
+	if _, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker)); err != nil {
+		t.Fatalf("recover lease: %v", err)
+	}
+
+	_, err := NewAcquireLeaseService(pool).AcquireLease(ctx, AcquireLeaseCommand{
+		OperationID: operationID, AttemptKind: AttemptIssuance,
+		WorkerInstanceID: worker.InstanceID, WorkerID: worker.WorkerID,
+		ProcessEpoch: worker.ProcessEpoch,
+	})
+	assertRepoError(t, err, ErrOperationNotProcessable)
+
+	if _, err := pool.Exec(ctx, `UPDATE worker_instance SET terminated_at = now() WHERE id = $1::uuid`,
+		worker.InstanceID); err != nil {
+		t.Fatalf("terminate recovered worker: %v", err)
+	}
+	var terminated bool
+	if err := pool.QueryRow(ctx, `SELECT terminated_at IS NOT NULL FROM worker_instance WHERE id = $1::uuid`,
+		worker.InstanceID).Scan(&terminated); err != nil {
+		t.Fatal(err)
+	}
+	if !terminated {
+		t.Fatal("worker was not terminated after recovery")
+	}
 }

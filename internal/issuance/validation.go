@@ -90,6 +90,12 @@ func ValidateOperation(operation Operation) error {
 	if operation.CbteType <= 0 || operation.PosNumber <= 0 || operation.IssueDate.IsZero() {
 		return ErrValidation
 	}
+	if operation.IssuerCUIT != "" && !cuitPattern.MatchString(operation.IssuerCUIT) {
+		return ErrValidation
+	}
+	if operation.CbteNumber != nil && *operation.CbteNumber <= 0 {
+		return ErrValidation
+	}
 	if err := ValidateOperationState(operation.State); err != nil {
 		return err
 	}

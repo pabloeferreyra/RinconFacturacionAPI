@@ -116,6 +116,11 @@ func seedIssuanceRepositoryScope(t *testing.T, ctx context.Context, pool *pgxpoo
 	}
 	activateTestCredential(t, ctx, pool, issuanceTestID(3, 3))
 	activateTestCredential(t, ctx, pool, issuanceTestID(3, 4))
+	if _, err := pool.Exec(ctx, `INSERT INTO invoice_number_sequence
+		(issuer_cuit, arca_environment, pos_number, cbte_type, last_reserved)
+		VALUES ('20123456789', 'sandbox', 1, 1, 0)`); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func activateTestCredential(t *testing.T, ctx context.Context, pool *pgxpool.Pool, credentialID string) {

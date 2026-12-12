@@ -60,6 +60,9 @@ func mapPgError(err error) error {
 		if strings.HasPrefix(pgErr.Message, "lease MK state or fence generation is invalid") {
 			return ErrMKUnavailable
 		}
+		if strings.HasPrefix(pgErr.Message, "invoice issuer does not match the operation") {
+			return ErrInvalidReference
+		}
 		if strings.HasPrefix(pgErr.Message, "invoice requires ") {
 			return ErrInvoiceNotAuthorized
 		}

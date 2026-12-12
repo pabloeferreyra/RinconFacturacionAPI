@@ -104,11 +104,11 @@ func TestPostgresIssuanceMigration(t *testing.T) {
 	if err := migrator.Up(); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	if v, dirty := version(); v != 11 || dirty {
-		t.Fatalf("migration version = %d, dirty=%v; want 11,false", v, dirty)
+	if v, dirty := version(); v != 12 || dirty {
+		t.Fatalf("migration version = %d, dirty=%v; want 12,false", v, dirty)
 	}
 
-	if err := migrator.Steps(-5); err != nil {
+	if err := migrator.Steps(-6); err != nil {
 		t.Fatalf("rollback issuance migrations: %v", err)
 	}
 	if v, dirty := version(); v != 6 || dirty {
@@ -128,8 +128,8 @@ func TestPostgresIssuanceMigration(t *testing.T) {
 	if err := migrator.Up(); err != nil {
 		t.Fatalf("reapply issuance migrations: %v", err)
 	}
-	if v, dirty := version(); v != 11 || dirty {
-		t.Fatalf("reapply version = %d, dirty=%v; want 11,false", v, dirty)
+	if v, dirty := version(); v != 12 || dirty {
+		t.Fatalf("reapply version = %d, dirty=%v; want 12,false", v, dirty)
 	}
 	check(`SELECT to_regclass('invoice_operation') IS NOT NULL
 		AND to_regclass('issuance_attempt') IS NOT NULL

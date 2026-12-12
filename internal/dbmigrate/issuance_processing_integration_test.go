@@ -173,7 +173,7 @@ func assertProcessing(t *testing.T, ctx context.Context, conn *pgx.Conn, query s
 func TestPostgresIssuanceProcessingMigration(t *testing.T) {
 	ctx, conn := setupProcessingTest(t)
 
-	assertProcessing(t, ctx, conn, `SELECT version = 11 AND NOT dirty FROM schema_migrations`)
+	assertProcessing(t, ctx, conn, `SELECT version = 12 AND NOT dirty FROM schema_migrations`)
 	assertProcessing(t, ctx, conn, `SELECT to_regclass('mk_usage_lease_one_processing_idx') IS NOT NULL
 		AND to_regprocedure('enforce_invoice_operation_fence()') IS NOT NULL
 		AND EXISTS (SELECT 1 FROM pg_trigger
