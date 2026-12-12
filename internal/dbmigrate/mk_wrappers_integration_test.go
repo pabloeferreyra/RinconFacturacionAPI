@@ -31,7 +31,7 @@ func testMKWrappersMigration(t *testing.T, conn *pgx.Conn, migrator *migrate.Mig
 			t.Fatalf("query %s: error = %v, want PostgreSQL code %s", query, err, code)
 		}
 	}
-	if err := migrator.Steps(-5); err != nil {
+	if err := migrator.Migrate(1); err != nil {
 		t.Fatalf("roll back empty MK migration: %v", err)
 	}
 	var absent bool

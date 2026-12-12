@@ -64,7 +64,7 @@ func TestPostgresMKAuditMigration(t *testing.T) {
 	if err := migrator.Up(); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
-	if err := migrator.Steps(-3); err != nil {
+	if err := migrator.Migrate(3); err != nil {
 		t.Fatalf("rollback empty audit migration: %v", err)
 	}
 	var absent bool
@@ -215,7 +215,7 @@ func TestPostgresMKAuditMigration(t *testing.T) {
 		{"update", `UPDATE mk_audit_event SET result='failure'`, "23514"},
 		{"delete", `DELETE FROM mk_audit_event`, "23514"},
 		{"truncate", `TRUNCATE mk_audit_event`, "23514"},
-		{"truncate with referenced history", `TRUNCATE mk_audit_event, mk_usage_lease, mk_drain_evidence, worker_mk_access, worker_instance`, "23514"},
+		{"truncate with referenced history", `TRUNCATE mk_audit_event, mk_usage_lease, mk_drain_evidence, worker_mk_access, worker_instance`, "0A000"},
 		{"delete referenced MK", `DELETE FROM mk_lifecycle WHERE crypto_environment='prod' AND mk_version=1`, "23503"},
 		{"delete referenced DEK", `DELETE FROM credential_dek`, "23503"},
 	}
