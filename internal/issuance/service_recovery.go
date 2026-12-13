@@ -43,22 +43,24 @@ type LeaseRecovery struct {
 }
 
 type RecoverLeaseService struct {
-	pool       *pgxpool.Pool
-	operations *OperationRepository
-	leases     *LeaseRepository
-	attempts   *AttemptRepository
-	audit      *AuditRepository
-	newID      func() (string, error)
+	pool                   *pgxpool.Pool
+	operations             *OperationRepository
+	leases                 *LeaseRepository
+	attempts               *AttemptRepository
+	audit                  *AuditRepository
+	reconciliationRequests *ReconciliationRequestRepository
+	newID                  func() (string, error)
 }
 
 func NewRecoverLeaseService(pool *pgxpool.Pool) *RecoverLeaseService {
 	return &RecoverLeaseService{
-		pool:       pool,
-		operations: NewOperationRepository(),
-		leases:     NewLeaseRepository(),
-		attempts:   NewAttemptRepository(),
-		audit:      NewAuditRepository(),
-		newID:      newOperationUUID,
+		pool:                   pool,
+		operations:             NewOperationRepository(),
+		leases:                 NewLeaseRepository(),
+		attempts:               NewAttemptRepository(),
+		audit:                  NewAuditRepository(),
+		reconciliationRequests: NewReconciliationRequestRepository(),
+		newID:                  newOperationUUID,
 	}
 }
 
@@ -134,6 +136,11 @@ func (s *RecoverLeaseService) RecoverLease(ctx context.Context, command RecoverL
 		}
 		if err := s.operations.MarkUncertain(ctx, tx,
 			command.OperationID, command.LeaseID, command.OperationFenceGeneration); err != nil {
+			return err
+		}
+		if _, err := s.reconciliationRequests.FailClaimedByRecovery(ctx, tx,
+			command.OperationID, command.LeaseID, "lease_recovered",
+			"reconciliation lease was recovered"); err != nil {
 			return err
 		}
 		finishedAt, err := s.leases.AbortRecovered(ctx, tx, command.OperationID, command.LeaseID)

@@ -272,6 +272,18 @@ func createAuthorizedPair(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 	return operation, attempt
 }
 
+func SetupIssuanceRepositoryIntegration(t *testing.T) (context.Context, *pgxpool.Pool) {
+	return setupIssuanceRepositoryIntegration(t)
+}
+
+func IssuanceTestIDExport(prefix, number int) string {
+	return issuanceTestID(prefix, number)
+}
+
+func NewTestOperationExport() Operation {
+	return newTestOperation(issuanceTestID(4, 999), "http-op")
+}
+
 func stringPtr(value string) *string {
 	return &value
 }
@@ -401,8 +413,13 @@ func TestPostgresAttemptRepository(t *testing.T) {
 	ctx, pool := setupIssuanceRepositoryIntegration(t)
 	operations := NewOperationRepository()
 	attempts := NewAttemptRepository()
+	seedLeaseMK(t, ctx, pool, 1, "active", 5)
+	worker := seedLeaseWorker(t, ctx, pool, 1)
+	seedLeaseAccess(t, ctx, pool, worker, 1, "active")
+	seedLeaseWrapper(t, ctx, pool, issuanceTestID(3, 3), 1, 0x01)
 
 	operation := newTestOperation(issuanceTestID(4, 10), "attempt-operation")
+	operation.FiscalCredentialID = issuanceTestID(3, 3)
 	createTestOperation(t, ctx, pool, operations, operation)
 
 	finished := testDate.Add(time.Hour)
@@ -426,6 +443,27 @@ func TestPostgresAttemptRepository(t *testing.T) {
 		}
 	}
 	commitTestTx(t, ctx, tx)
+
+	leaseID := issuanceTestID(9, 70)
+	if _, err := pool.Exec(ctx, `INSERT INTO mk_usage_lease
+		(id, crypto_environment, mk_version, operation_id, worker_instance_id,
+		 worker_id, process_epoch, fence_generation, operation_fence_generation,
+		 started_at, heartbeat_at, state)
+		VALUES ($1::uuid, 'test', 1, $2::uuid, $3::uuid, $4, $5::uuid,
+			5::numeric, 1, now(), now(), 'open')`,
+		leaseID, operation.ID, worker.InstanceID, worker.WorkerID, worker.ProcessEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE invoice_operation SET state = 'processing',
+		fence_generation = 1, processing_lease_id = $1::uuid, processing_fence_generation = 1
+		WHERE id = $2::uuid`, leaseID, operation.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE issuance_attempt SET processing_lease_id = $1::uuid,
+		operation_fence_generation = 1 WHERE operation_id = $2::uuid`, leaseID, operation.ID); err != nil {
+		t.Fatal(err)
+	}
+	fence := int64(1)
 
 	tx = beginTestTx(t, ctx, pool)
 	got, err := attempts.GetByOperationAndID(ctx, tx, operation.ID, second.ID)
@@ -479,6 +517,8 @@ func TestPostgresAttemptRepository(t *testing.T) {
 	second.ARCAResultCode = stringPtr("A")
 	second.ARCAResultMessage = stringPtr("approved")
 	second.ResponseHash = bytes.Repeat([]byte{0x02}, 32)
+	second.ProcessingLeaseID = &leaseID
+	second.OperationFenceGeneration = &fence
 	tx = beginTestTx(t, ctx, pool)
 	if err := attempts.UpdateResult(ctx, tx, second); err != nil {
 		t.Fatal(err)
@@ -501,6 +541,8 @@ func TestPostgresAttemptRepository(t *testing.T) {
 	missing := newTestAttempt(issuanceTestID(5, 99), operation.ID, 5)
 	missing.Status = AttemptUncertain
 	missing.FinishedAt = &finished
+	missing.ProcessingLeaseID = &leaseID
+	missing.OperationFenceGeneration = &fence
 	tx = beginTestTx(t, ctx, pool)
 	assertRepoError(t, attempts.UpdateResult(ctx, tx, missing), ErrAttemptNotFound)
 	rollbackTestTx(t, ctx, tx)
@@ -508,8 +550,13 @@ func TestPostgresAttemptRepository(t *testing.T) {
 	invalidStatus := newTestAttempt(issuanceTestID(5, 6), operation.ID, 5)
 	invalidStatus.Status = AttemptStatus("unknown")
 	invalidStatus.FinishedAt = &finished
+	invalidStatus.ProcessingLeaseID = &leaseID
+	invalidStatus.OperationFenceGeneration = &fence
 	tx = beginTestTx(t, ctx, pool)
-	if err := attempts.Create(ctx, tx, newTestAttempt(issuanceTestID(5, 6), operation.ID, 5)); err != nil {
+	invalidStored := newTestAttempt(issuanceTestID(5, 6), operation.ID, 5)
+	invalidStored.ProcessingLeaseID = &leaseID
+	invalidStored.OperationFenceGeneration = &fence
+	if err := attempts.Create(ctx, tx, invalidStored); err != nil {
 		t.Fatal(err)
 	}
 	assertRepoError(t, attempts.UpdateResult(ctx, tx, invalidStatus), ErrInvalidTransition)
@@ -517,8 +564,13 @@ func TestPostgresAttemptRepository(t *testing.T) {
 
 	missingFinishedAt := newTestAttempt(issuanceTestID(5, 8), operation.ID, 7)
 	missingFinishedAt.Status = AttemptUncertain
+	missingFinishedAt.ProcessingLeaseID = &leaseID
+	missingFinishedAt.OperationFenceGeneration = &fence
 	tx = beginTestTx(t, ctx, pool)
-	if err := attempts.Create(ctx, tx, newTestAttempt(issuanceTestID(5, 8), operation.ID, 7)); err != nil {
+	missingStored := newTestAttempt(issuanceTestID(5, 8), operation.ID, 7)
+	missingStored.ProcessingLeaseID = &leaseID
+	missingStored.OperationFenceGeneration = &fence
+	if err := attempts.Create(ctx, tx, missingStored); err != nil {
 		t.Fatal(err)
 	}
 	assertRepoError(t, attempts.UpdateResult(ctx, tx, missingFinishedAt), ErrInvalidTransition)
@@ -679,6 +731,27 @@ func TestPostgresSharedTransactionRollback(t *testing.T) {
 	assertRepoError(t, err, ErrOperationNotFound)
 	_, err = attempts.GetByOperationAndID(ctx, tx, operation.ID, attempt.ID)
 	assertRepoError(t, err, ErrAttemptNotFound)
+	rollbackTestTx(t, ctx, tx)
+}
+
+func TestPostgresOperationGetForScope(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	repo := NewOperationRepository()
+	operation := newTestOperation(issuanceTestID(4, 70), "scope-op")
+	createTestOperation(t, ctx, pool, repo, operation)
+
+	tx := beginTestTx(t, ctx, pool)
+	got, err := repo.GetForScope(ctx, tx, operation.TenantID, operation.ApplicationID, operation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != operation.ID {
+		t.Fatalf("got = %s", got.ID)
+	}
+	_, err = repo.GetForScope(ctx, tx, issuanceTestID(1, 2), operation.ApplicationID, operation.ID)
+	assertRepoError(t, err, ErrOperationNotFound)
+	_, err = repo.GetForScope(ctx, tx, operation.TenantID, issuanceTestID(2, 2), operation.ID)
+	assertRepoError(t, err, ErrOperationNotFound)
 	rollbackTestTx(t, ctx, tx)
 }
 

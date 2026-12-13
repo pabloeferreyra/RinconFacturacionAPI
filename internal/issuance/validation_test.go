@@ -115,7 +115,7 @@ func TestValidateOperationTransition(t *testing.T) {
 		{"processing to uncertain", OperationProcessing, OperationUncertain, nil},
 		{"processing to authorized", OperationProcessing, OperationAuthorized, nil},
 		{"processing to rejected", OperationProcessing, OperationRejected, nil},
-		{"processing to pending", OperationProcessing, OperationPending, ErrInvalidTransition},
+		{"processing to pending", OperationProcessing, OperationPending, nil},
 		{"uncertain to processing is not generic", OperationUncertain, OperationProcessing, ErrInvalidTransition},
 		{"uncertain to authorized", OperationUncertain, OperationAuthorized, ErrInvalidTransition},
 		{"authorized to processing", OperationAuthorized, OperationProcessing, ErrInvalidTransition},
@@ -161,7 +161,7 @@ func TestOperationStateForAttempt(t *testing.T) {
 	}{
 		{"authorized", AttemptARCAAuthorized, OperationAuthorized, nil},
 		{"rejected", AttemptARCARejected, OperationRejected, nil},
-		{"transport failed", AttemptTransportFailed, OperationUncertain, nil},
+		{"transport failed", AttemptTransportFailed, "", ErrInvalidTransition},
 		{"uncertain", AttemptUncertain, OperationUncertain, nil},
 		{"started", AttemptStarted, "", ErrInvalidTransition},
 		{"invalid", AttemptStatus("unknown"), "", ErrValidation},
@@ -186,7 +186,7 @@ func TestValidateAttemptOutcome(t *testing.T) {
 	}{
 		{"authorized", OperationProcessing, AttemptARCAAuthorized, nil},
 		{"rejected", OperationProcessing, AttemptARCARejected, nil},
-		{"transport failed", OperationProcessing, AttemptTransportFailed, nil},
+		{"transport failed", OperationProcessing, AttemptTransportFailed, ErrInvalidTransition},
 		{"uncertain", OperationProcessing, AttemptUncertain, nil},
 		{"started", OperationProcessing, AttemptStarted, ErrInvalidTransition},
 		{"operation not processing", OperationUncertain, AttemptARCAAuthorized, ErrInvalidTransition},

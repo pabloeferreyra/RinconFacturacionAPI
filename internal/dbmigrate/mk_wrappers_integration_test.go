@@ -71,8 +71,8 @@ func testMKWrappersMigration(t *testing.T, conn *pgx.Conn, migrator *migrate.Mig
 
 	wrapper := func(dek, mk int, env, state, wrapped, nonce string, rowVersion int) string {
 		return fmt.Sprintf(`INSERT INTO dek_wrapper
-			(credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, state, row_version)
-			VALUES ('22222222-2222-4222-8222-222222222222', %d, %d, '%s', %s, %s, 1, '\x01', '%s', %d)`,
+			(credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, salt, state, row_version)
+			VALUES ('22222222-2222-4222-8222-222222222222', %d, %d, '%s', %s, %s, 1, '\x01', decode(repeat('05', 32), 'hex'), '%s', %d)`,
 			dek, mk, env, wrapped, nonce, state, rowVersion)
 	}
 	const ciphertext = "decode(repeat('00', 48), 'hex')"
@@ -81,9 +81,10 @@ func testMKWrappersMigration(t *testing.T, conn *pgx.Conn, migrator *migrate.Mig
 	exec(wrapper(1, 1, "prod", "active", ciphertext, nonce1, 1))
 	exec(wrapper(2, 5, "prod", "archived", ciphertext, "decode(repeat('03', 12), 'hex')", 1))
 	exec(`INSERT INTO dek_wrapper (credential_id, dek_version, mk_version, crypto_environment,
-		wrapped_dek, nonce, ctx_schema, ctx_bytes, state)
+		wrapped_dek, nonce, ctx_schema, ctx_bytes, salt, state)
 		VALUES ('22222222-2222-4222-8222-222222222222', 1, 4294967295, 'prod',
-			decode(repeat('00', 48), 'hex'), decode(repeat('04', 12), 'hex'), 1, '\x01', 'archived')`)
+			decode(repeat('00', 48), 'hex'), decode(repeat('04', 12), 'hex'), 1, '\x01',
+			decode(repeat('05', 32), 'hex'), 'archived')`)
 	var initialVersion int64
 	if err := conn.QueryRow(ctx, "SELECT row_version FROM dek_wrapper WHERE mk_version = 4294967295").Scan(&initialVersion); err != nil || initialVersion != 1 {
 		t.Fatalf("default row version = %d, error = %v", initialVersion, err)
@@ -111,8 +112,14 @@ func testMKWrappersMigration(t *testing.T, conn *pgx.Conn, migrator *migrate.Mig
 		{"purged without reason", `UPDATE dek_wrapper SET state = 'purged', wrapped_dek = '\x', purged_at = now() WHERE mk_version = 1`, "23514"},
 		{"purge fields on active", `UPDATE dek_wrapper SET purged_at = now() WHERE mk_version = 1`, "23514"},
 		{"invalid row version", `UPDATE dek_wrapper SET row_version = 0 WHERE mk_version = 1`, "23514"},
-		{"invalid context schema", `INSERT INTO dek_wrapper (credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, state)
-			VALUES ('22222222-2222-4222-8222-222222222222', 1, 6, 'prod', decode(repeat('00', 48), 'hex'), decode(repeat('02', 12), 'hex'), 256, '\x01', 'archived')`, "23514"},
+		{"invalid context schema", `INSERT INTO dek_wrapper (credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, salt, state)
+			VALUES ('22222222-2222-4222-8222-222222222222', 1, 6, 'prod', decode(repeat('00', 48), 'hex'), decode(repeat('02', 12), 'hex'), 256, '\x01', decode(repeat('05', 32), 'hex'), 'archived')`, "23514"},
+		{"missing salt", `INSERT INTO dek_wrapper (credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, state)
+			VALUES ('22222222-2222-4222-8222-222222222222', 1, 6, 'prod', decode(repeat('00', 48), 'hex'), decode(repeat('02', 12), 'hex'), 1, '\x01', 'archived')`, "23514"},
+		{"short salt", `INSERT INTO dek_wrapper (credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, salt, state)
+			VALUES ('22222222-2222-4222-8222-222222222222', 1, 6, 'prod', decode(repeat('00', 48), 'hex'), decode(repeat('02', 12), 'hex'), 1, '\x01', decode(repeat('05', 31), 'hex'), 'archived')`, "23514"},
+		{"long salt", `INSERT INTO dek_wrapper (credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, salt, state)
+			VALUES ('22222222-2222-4222-8222-222222222222', 1, 6, 'prod', decode(repeat('00', 48), 'hex'), decode(repeat('02', 12), 'hex'), 1, '\x01', decode(repeat('05', 33), 'hex'), 'archived')`, "23514"},
 		{"change wrapped material", `UPDATE dek_wrapper SET wrapped_dek = decode(repeat('02', 48), 'hex') WHERE mk_version = 1`, "23514"},
 		{"change context", `UPDATE dek_wrapper SET ctx_bytes = '\x02' WHERE mk_version = 1`, "23514"},
 		{"delete wrapper", `DELETE FROM dek_wrapper WHERE mk_version = 1`, "23514"},
@@ -134,6 +141,7 @@ func testMKWrappersMigration(t *testing.T, conn *pgx.Conn, migrator *migrate.Mig
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) { reject(t, tt.query, tt.code) })
 	}
+	reject(t, `UPDATE dek_wrapper SET salt = decode(repeat('06', 32), 'hex') WHERE mk_version = 1`, "23514")
 
 	exec(wrapper(2, 1, "prod", "archived", ciphertext, nonce2, 1))
 	for i, state := range []string{"active", "superseded", "archived", "quarantined"} {

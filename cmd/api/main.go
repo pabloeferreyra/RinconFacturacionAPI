@@ -18,6 +18,7 @@ import (
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/config"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/database"
 	apihttp "github.com/pabloeferreyra/RinconFacturacionAPI/internal/http"
+	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/issuance"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/pepper"
 )
 
@@ -30,12 +31,13 @@ func main() {
 }
 
 func run() (*slog.Logger, error) {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	cfg, err := config.Load()
 	if err != nil {
 		return logger, fmt.Errorf("load configuration: %w", err)
 	}
-	logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger = config.NewLogger(cfg)
+	slog.SetDefault(logger)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	ctx, releaseSignals := signalContext(signals, func() { signal.Stop(signals) })
@@ -63,7 +65,12 @@ func run() (*slog.Logger, error) {
 	adminHandler := admin.NewHandler(adminAuth, adminOps)
 	adminMux := http.NewServeMux()
 	admin.RegisterRoutes(adminMux, adminHandler)
-	clientRouter := apihttp.NewRouter(db, authenticator.Middleware)
+	admin.RegisterReconciliationRoutes(adminMux, db)
+	operationHandler := apihttp.NewOperationHandler(db, issuance.NewCreateOperationService(db))
+	clientRouter := apihttp.NewRouter(db, authenticator.Middleware, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /operations", operationHandler.CreateOperation)
+		mux.HandleFunc("GET /operations/{id}", operationHandler.GetOperation)
+	})
 
 	server := &http.Server{
 		Addr: cfg.HTTPAddr,

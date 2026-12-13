@@ -23,6 +23,7 @@ func newCreateOperationCommand(key string, hashByte byte) CreateOperationCommand
 		RequestPayload:     json.RawMessage(`{"amount": 10.00}`),
 		CbteType:           1,
 		PosNumber:          1,
+		IssuerCUIT:         "20123456789",
 		IssueDate:          testDate,
 	}
 }

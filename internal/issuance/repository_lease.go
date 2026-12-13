@@ -325,8 +325,20 @@ type RecoveryLease struct {
 }
 
 // LockForRecovery locks the lease that belongs to the operation. The expiration
-// boundary is the same one used by heartbeat and by ListExpired.
+// boundary is the same one used by heartbeat and by ListExpired. The caller
+// must hold the operation row lock first.
 func (r *LeaseRepository) LockForRecovery(ctx context.Context, tx pgx.Tx, operationID, leaseID string) (RecoveryLease, error) {
+	return r.lockLease(ctx, tx, operationID, leaseID)
+}
+
+// LockForProcessing locks the lease that belongs to a processing operation and
+// reports its state, fence and expiration. The caller must hold the operation
+// row lock first.
+func (r *LeaseRepository) LockForProcessing(ctx context.Context, tx pgx.Tx, operationID, leaseID string) (RecoveryLease, error) {
+	return r.lockLease(ctx, tx, operationID, leaseID)
+}
+
+func (r *LeaseRepository) lockLease(ctx context.Context, tx pgx.Tx, operationID, leaseID string) (RecoveryLease, error) {
 	var lease RecoveryLease
 	err := tx.QueryRow(ctx, `SELECT id::text, operation_id::text, worker_instance_id::text,
 		worker_id, process_epoch::text, crypto_environment, mk_version,

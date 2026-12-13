@@ -60,6 +60,14 @@ func (r *OperationRepository) Get(ctx context.Context, tx pgx.Tx, id string) (Op
 	return scanOperation(tx.QueryRow(ctx, operationSelect+" WHERE id = $1::uuid", id))
 }
 
+// GetForScope returns an operation only when it belongs to the given tenant and
+// application. A missing or foreign-scope operation is reported as not found.
+func (r *OperationRepository) GetForScope(ctx context.Context, tx pgx.Tx, tenantID, applicationID, id string) (Operation, error) {
+	return scanOperation(tx.QueryRow(ctx, operationSelect+`
+		WHERE id = $1::uuid AND tenant_id = $2::uuid AND application_id = $3::uuid`,
+		id, tenantID, applicationID))
+}
+
 func (r *OperationRepository) GetByIdempotencyKey(ctx context.Context, tx pgx.Tx, tenantID, applicationID, key string) (Operation, error) {
 	return scanOperation(tx.QueryRow(ctx, operationSelect+`
 		WHERE tenant_id = $1::uuid AND application_id = $2::uuid AND idempotency_key = $3`,
@@ -68,6 +76,32 @@ func (r *OperationRepository) GetByIdempotencyKey(ctx context.Context, tx pgx.Tx
 
 func (r *OperationRepository) Lock(ctx context.Context, tx pgx.Tx, id string) (Operation, error) {
 	return scanOperation(tx.QueryRow(ctx, operationSelect+" WHERE id = $1::uuid FOR UPDATE", id))
+}
+
+// ListPending returns up to limit operations in the pending state. It is a plain
+// read: it takes no locks and changes no rows. Multiple workers may receive the
+// same candidate; AcquireLeaseService resolves the contention.
+func (r *OperationRepository) ListPending(ctx context.Context, q rowsQuerier, limit int) ([]Operation, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := q.Query(ctx, operationSelect+" WHERE state = 'pending' ORDER BY created_at, id LIMIT $1", limit)
+	if err != nil {
+		return nil, fmt.Errorf("list pending operations: %w", err)
+	}
+	defer rows.Close()
+	result := make([]Operation, 0)
+	for rows.Next() {
+		operation, err := scanOperation(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, operation)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending operations: %w", err)
+	}
+	return result, nil
 }
 
 // MarkProcessing moves the operation to processing with a new fence generation.
@@ -113,6 +147,124 @@ func (r *OperationRepository) MarkUncertain(ctx context.Context, tx pgx.Tx, id, 
 	default:
 		return ErrLeaseConflict
 	}
+}
+
+// FinishFenced persists a terminal authorization or rejection only while the
+// worker still owns the processing lease and the operation fence is current.
+// It follows the global lock order operation, lease: the operation row lock
+// serializes it with UpdateResult, heartbeat and recovery, so a late worker
+// result can no longer confirm after the operation finished.
+func (r *OperationRepository) FinishFenced(ctx context.Context, tx pgx.Tx,
+	id, leaseID string, fence int64, state OperationState, errorCode, errorMessage *string) error {
+	if state != OperationAuthorized && state != OperationRejected {
+		return ErrInvalidTransition
+	}
+	operation, err := r.Lock(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if operation.State != OperationProcessing {
+		return ErrLeaseNotRecoverable
+	}
+	if operation.ProcessingLeaseID == nil || *operation.ProcessingLeaseID != leaseID ||
+		operation.ProcessingFenceGeneration == nil || *operation.ProcessingFenceGeneration != fence ||
+		operation.FenceGeneration != fence {
+		return ErrLeaseNotRecoverable
+	}
+
+	var leaseState string
+	var leaseFence int64
+	var heartbeatFresh bool
+	err = tx.QueryRow(ctx, `SELECT state, operation_fence_generation,
+		heartbeat_at >= clock_timestamp() - interval '30 seconds'
+		FROM mk_usage_lease
+		WHERE id = $1::uuid AND operation_id = $2::uuid
+		FOR UPDATE`, leaseID, id).Scan(&leaseState, &leaseFence, &heartbeatFresh)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrLeaseNotRecoverable
+	}
+	if err != nil {
+		return fmt.Errorf("lock lease for finish: %w", err)
+	}
+	if leaseState != "open" || !heartbeatFresh || leaseFence != fence {
+		return ErrLeaseNotRecoverable
+	}
+
+	tag, err := tx.Exec(ctx, `UPDATE invoice_operation
+		SET state = $4, error_code = $5, error_message = $6,
+			processing_lease_id = NULL, processing_fence_generation = NULL,
+			finished_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND state = 'processing'
+		  AND processing_lease_id = $2::uuid AND processing_fence_generation = $3
+		  AND fence_generation = $3`,
+		id, leaseID, fence, string(state), errorCode, errorMessage)
+	if err != nil {
+		return mapPgError(err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrLeaseNotRecoverable
+	}
+	return nil
+}
+
+// MarkPendingTransportFailed moves a processing operation back to pending after a
+// demonstrated transport failure. It clears the lease fields, keeps finished_at
+// NULL and does not decrease fence_generation. The lease must still be open and
+// owned by the caller.
+func (r *OperationRepository) MarkPendingTransportFailed(ctx context.Context, tx pgx.Tx,
+	id, leaseID string, fence int64, errorCode, errorMessage *string) error {
+	operation, err := r.Lock(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if operation.State != OperationProcessing {
+		return ErrLeaseNotRecoverable
+	}
+	if operation.ProcessingLeaseID == nil || *operation.ProcessingLeaseID != leaseID ||
+		operation.ProcessingFenceGeneration == nil || *operation.ProcessingFenceGeneration != fence ||
+		operation.FenceGeneration != fence {
+		return ErrLeaseNotRecoverable
+	}
+
+	var leaseState string
+	var leaseFence int64
+	var heartbeatFresh bool
+	err = tx.QueryRow(ctx, `SELECT state, operation_fence_generation,
+		heartbeat_at >= clock_timestamp() - interval '30 seconds'
+		FROM mk_usage_lease
+		WHERE id = $1::uuid AND operation_id = $2::uuid
+		FOR UPDATE`, leaseID, id).Scan(&leaseState, &leaseFence, &heartbeatFresh)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrLeaseNotRecoverable
+	}
+	if err != nil {
+		return fmt.Errorf("lock lease for transport failure: %w", err)
+	}
+	if leaseState != "open" || !heartbeatFresh || leaseFence != fence {
+		return ErrLeaseNotRecoverable
+	}
+
+	tag, err := tx.Exec(ctx, `UPDATE invoice_operation
+		SET state = 'pending', error_code = $4, error_message = $5,
+			processing_lease_id = NULL, processing_fence_generation = NULL,
+			finished_at = NULL, updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND state = 'processing'
+		  AND processing_lease_id = $2::uuid AND processing_fence_generation = $3
+		  AND fence_generation = $3`,
+		id, leaseID, fence, errorCode, errorMessage)
+	if err != nil {
+		return mapPgError(err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrLeaseNotRecoverable
+	}
+	return nil
+}
+
+// FinishTransportFailed is an alias for MarkPendingTransportFailed.
+func (r *OperationRepository) FinishTransportFailed(ctx context.Context, tx pgx.Tx,
+	id, leaseID string, fence int64, errorCode, errorMessage *string) error {
+	return r.MarkPendingTransportFailed(ctx, tx, id, leaseID, fence, errorCode, errorMessage)
 }
 
 // CbteNumber returns the fiscal number that the operation has reserved. An

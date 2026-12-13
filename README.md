@@ -209,3 +209,174 @@ No ejecutes una migración fallida de nuevo ni marques una versión como limpia
 sin determinar qué sentencias llegaron a aplicarse. En producción, este comando
 debe ejecutarse como una única tarea controlada antes del despliegue de la API;
 la configuración de Docker o Dokploy se definirá en una etapa posterior.
+## Sincronización de numeración fiscal
+
+`cmd/sync-numbering` prepara explícitamente la numeración de un punto de venta
+y tipo de comprobante antes de habilitar la emisión. No emite comprobantes ni
+crea operaciones.
+
+Ejecutá:
+
+```powershell
+$env:DATABASE_URL = 'postgres://localhost:5432/facturacion?sslmode=verify-full'
+$env:MK_SECRET_DIR = 'C:\ruta\secretos'
+$env:CRYPTO_ENVIRONMENT = 'production'
+$env:MK_VERSIONS = '1'
+$env:PEPPER_ACTIVE_VERSION = '1'
+go run ./cmd/sync-numbering `
+  -tenant-id 11111111-1111-4111-8111-111111111111 `
+  -credential-id 3f2b9c1e-4a5d-4e8f-9b6a-0c1d2e3f4a5b `
+  -arca-environment sandbox `
+  -pos-number 1 `
+  -cbte-type 1
+```
+
+Argumentos obligatorios:
+
+- `-tenant-id`: identificador del tenant.
+- `-credential-id`: identificador de la credencial fiscal persistida.
+- `-arca-environment`: `sandbox` o `production`.
+- `-pos-number`: punto de venta.
+- `-cbte-type`: tipo de comprobante.
+
+Variables de entorno necesarias: `DATABASE_URL`, `MK_SECRET_DIR`,
+`CRYPTO_ENVIRONMENT`, `MK_VERSIONS`, `PEPPER_ACTIVE_VERSION` y las variables
+usuales de configuración TLS de PostgreSQL.
+
+El comando verifica que la credencial corresponda al tenant y ambiente indicados,
+obtiene el ticket WSAA usando la custodia existente y consulta
+`FECompUltimoAutorizado`. Si la secuencia no existe, la inicializa con el número
+informado por ARCA. Si ya existe, la sincroniza. Imprime el número informado por
+ARCA, el anterior autorizado, el resultante y si se actualizó.
+
+Si ARCA informa un número menor al registrado localmente, el comando falla con
+un error de inconsistencia. En ese caso no se reduce ningún contador ni se
+sobrescribe información local; se requiere intervención operativa.
+
+Cada combinación de CUIT, ambiente ARCA, punto de venta y tipo de comprobante
+debe prepararse antes de emitir comprobantes.
+
+## Despliegue con Docker y Dokploy
+
+### Arquitectura de procesos
+
+La aplicación tiene tres procesos independientes:
+
+- `cmd/api`: API HTTP.
+- `cmd/worker`: procesamiento de emisión y reconciliación.
+- `cmd/migrate`: migraciones PostgreSQL de ejecución puntual.
+
+API y worker usan la misma imagen Docker. Las migraciones se ejecutan explícitamente
+antes de iniciar o actualizar API y worker.
+
+### Construcción de la imagen
+
+```powershell
+docker build -t rincon-facturacion-api:latest .
+```
+
+La imagen contiene `/app/api`, `/app/worker` y `/app/migrate`. No contiene secretos.
+
+### Ejecución local con Docker Compose
+
+1. Copiá `.env.example` a `.env`.
+2. Ajustá `DATABASE_URL` a la instancia PostgreSQL alcanzable desde los contenedores.
+3. Creá los directorios de secretos y colocá los archivos correspondientes.
+4. Ejecutá las migraciones:
+   ```powershell
+   docker compose --profile migrate run --rm migrate
+   ```
+5. Iniciá API y worker:
+   ```powershell
+   docker compose up -d api worker
+   ```
+
+El servicio `migrate` tiene profile `migrate`; no se inicia con `docker compose up`.
+
+### Migraciones
+
+Las migraciones deben ejecutarse antes de iniciar la nueva versión de API y worker:
+
+```powershell
+docker compose --profile migrate run --rm migrate
+```
+
+Si una migración falla, detené el despliegue y revisá el estado antes de continuar.
+
+### Variables de entorno
+
+API:
+
+- `DATABASE_URL`
+- `HTTP_ADDR`
+- `LOG_LEVEL`
+- `PEPPER_DIR`
+- `PEPPER_ACTIVE_VERSION`
+
+Worker:
+
+- `DATABASE_URL`
+- `LOG_LEVEL`
+- `MK_SECRET_DIR`
+- `CRYPTO_ENVIRONMENT`
+- `MK_VERSIONS`
+- `WORKER_COUNT`
+- `WORKER_POLL_INTERVAL`
+- `WORKER_HEARTBEAT_INTERVAL`
+- `WORKER_RECOVERY_INTERVAL`
+- `WORKER_LEASE_EXPIRY`
+- `WORKER_BATCH_SIZE`
+- `WORKER_ID`
+
+Migraciones:
+
+- `DATABASE_URL`
+
+### Secretos
+
+- Montá los archivos de pepper en `PEPPER_HOST_DIR`, que se monta en `/run/secrets`.
+- Montá los archivos de MK en `MK_SECRET_HOST_DIR`, que se monta en `/run/secrets`.
+- No versiones `.env`, MK, pepper ni credenciales fiscales.
+- No incluyas secretos como argumentos de construcción Docker.
+
+### PostgreSQL externo
+
+PostgreSQL no forma parte de este despliegue. La conexión se configura con
+`DATABASE_URL`, usando una dirección y puerto realmente alcanzables desde los
+contenedores.
+
+Si API, worker y PostgreSQL están en proyectos separados de Dokploy, no asumas
+que comparten red. Creá una red Docker externa compartida y conectá los servicios
+que la necesiten. Documentá el nombre real de la red en tu entorno; este
+repositorio no fija uno.
+
+La conexión debe mantener `sslmode=verify-full`.
+
+### Configuración en Dokploy
+
+1. Creá una aplicación Docker Compose.
+2. Usá el `Dockerfile` y `docker-compose.yml` de este repositorio.
+3. Configurá las variables de entorno en Dokploy.
+4. Montá los secretos necesarios en los contenedores.
+5. Configurá la conectividad con PostgreSQL externo mediante `DATABASE_URL`.
+6. Ejecutá `migrate` antes de actualizar API y worker.
+7. Actualizá API y worker de forma independiente.
+
+### Health checks y apagado
+
+- `/healthz` comprueba la disponibilidad básica del proceso API.
+- `/readyz` comprueba PostgreSQL.
+- El worker no expone endpoint propio de salud.
+- Docker concede tiempo de gracia para el apagado ordenado.
+- La indisponibilidad temporal de ARCA no impide iniciar la API.
+
+### Diagnóstico habitual
+
+- Si las migraciones fallan, revisá `DATABASE_URL`, TLS y permisos.
+- Si el worker no puede usar una MK, revisá `MK_SECRET_DIR`, `CRYPTO_ENVIRONMENT`,
+  `MK_VERSIONS` y el estado de `mk_lifecycle`.
+- Si la API no está lista, revisá `/readyz` y la conectividad a PostgreSQL.
+
+## Observabilidad
+
+Ver `docs/observability.md` para configuracion de `LOG_FORMAT`, `LOG_LEVEL`, campos de correlacion, consultas operativas y alertas sugeridas.

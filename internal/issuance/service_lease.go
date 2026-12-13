@@ -133,7 +133,7 @@ func (s *AcquireLeaseService) AcquireLease(ctx context.Context, command AcquireL
 			return err
 		}
 
-		if command.AttemptKind == AttemptIssuance {
+		if command.AttemptKind == AttemptIssuance && operation.CbteNumber == nil {
 			if _, err := s.numberSequences.Assign(ctx, tx, AssignNumberRequest{
 				NumberSequenceIdentity: NumberSequenceIdentity{
 					IssuerCUIT:      operation.IssuerCUIT,

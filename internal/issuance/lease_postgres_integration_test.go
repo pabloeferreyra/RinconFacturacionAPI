@@ -22,6 +22,7 @@ type leaseTestWorker struct {
 func leaseTestOperation(id, key string) Operation {
 	operation := newTestOperation(id, key)
 	operation.FiscalCredentialID = issuanceTestID(3, 3)
+	operation.IssuerCUIT = "20123456789"
 	return operation
 }
 
@@ -89,8 +90,9 @@ func seedLeaseWrapper(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cre
 	nonce[0] = nonceByte
 	_, err := pool.Exec(ctx, `INSERT INTO dek_wrapper
 		(credential_id, dek_version, mk_version, crypto_environment, wrapped_dek,
-		 nonce, ctx_schema, ctx_bytes, state)
-		VALUES ($1::uuid, 1, $2, $3, $4, $5, 1, $6, 'active')`,
+		 nonce, ctx_schema, ctx_bytes, salt, state)
+		VALUES ($1::uuid, 1, $2, $3, $4, $5, 1, $6,
+			decode(repeat('05', 32), 'hex'), 'active')`,
 		credentialID, mkVersion, leaseTestCryptoEnvironment,
 		make([]byte, 48), nonce, []byte{0x01})
 	if err != nil {
@@ -1907,5 +1909,68 @@ func TestPostgresRecoverLeaseRejectsIssuanceAndFreesWorker(t *testing.T) {
 	}
 	if !terminated {
 		t.Fatal("worker was not terminated after recovery")
+	}
+}
+
+func TestPostgresRecoverLeaseFailsClaimedReconciliationRequest(t *testing.T) {
+	ctx, pool := setupIssuanceRepositoryIntegration(t)
+	worker := seedHeartbeatScope(t, ctx, pool)
+	operationID := issuanceTestID(4, 170)
+	leaseID := issuanceTestID(9, 170)
+	requestID := issuanceTestID(10, 170)
+	operatorID := issuanceTestID(6, 170)
+	seedRecoverableLease(t, ctx, pool, worker, operationID, leaseID, issuanceTestID(5, 170), "recovery-reconciliation-request", 31)
+
+	_, err := pool.Exec(ctx, `INSERT INTO operator (id, username, password_hash, role, state)
+		VALUES ($1::uuid, $2, 'hash', 'operator', 'active')
+		ON CONFLICT (id) DO NOTHING`, operatorID, "recovery-operator")
+	if err != nil {
+		t.Fatalf("seed operator: %v", err)
+	}
+	_, err = pool.Exec(ctx, `INSERT INTO reconciliation_request
+		(id, operation_id, requested_by_operator_id, state, claimed_by_worker_instance_id,
+		 claimed_by_worker_id, claimed_by_process_epoch, lease_id, requested_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, 'claimed', $4::uuid, $5, $6::uuid, $7::uuid, now())`,
+		requestID, operationID, operatorID, worker.InstanceID, worker.WorkerID, worker.ProcessEpoch, leaseID)
+	if err != nil {
+		t.Fatalf("seed reconciliation request: %v", err)
+	}
+
+	if _, err := NewRecoverLeaseService(pool).RecoverLease(ctx, newRecoveryCommand(operationID, leaseID, worker)); err != nil {
+		t.Fatalf("recover lease: %v", err)
+	}
+
+	var state string
+	var finishedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT state, finished_at FROM reconciliation_request WHERE id = $1::uuid`, requestID).Scan(&state, &finishedAt); err != nil {
+		t.Fatalf("read reconciliation request: %v", err)
+	}
+	if state != "failed" || finishedAt == nil {
+		t.Fatalf("request state = %s, finished_at = %v; want failed", state, finishedAt)
+	}
+
+	row := readLeaseOperation(t, ctx, pool, operationID)
+	if row.State != "uncertain" {
+		t.Fatalf("operation state = %s; want uncertain", row.State)
+	}
+
+	newRequestID := issuanceTestID(10, 171)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	err = NewReconciliationRequestRepository().Create(ctx, tx, ReconciliationRequest{
+		ID:                    newRequestID,
+		OperationID:           operationID,
+		RequestedByOperatorID: operatorID,
+		State:                 ReconciliationRequested,
+		RequestedAt:           time.Now().UTC(),
+	})
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("create new reconciliation request: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit tx: %v", err)
 	}
 }

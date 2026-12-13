@@ -90,7 +90,7 @@ func ValidateOperation(operation Operation) error {
 	if operation.CbteType <= 0 || operation.PosNumber <= 0 || operation.IssueDate.IsZero() {
 		return ErrValidation
 	}
-	if operation.IssuerCUIT != "" && !cuitPattern.MatchString(operation.IssuerCUIT) {
+	if !cuitPattern.MatchString(operation.IssuerCUIT) {
 		return ErrValidation
 	}
 	if operation.CbteNumber != nil && *operation.CbteNumber <= 0 {
@@ -212,7 +212,7 @@ func ValidateOperationTransition(from, to OperationState) error {
 			return nil
 		}
 	case OperationProcessing:
-		if to == OperationUncertain || to == OperationAuthorized || to == OperationRejected {
+		if to == OperationUncertain || to == OperationAuthorized || to == OperationRejected || to == OperationPending {
 			return nil
 		}
 	}
@@ -262,8 +262,10 @@ func OperationStateForAttempt(status AttemptStatus) (OperationState, error) {
 		return OperationAuthorized, nil
 	case AttemptARCARejected:
 		return OperationRejected, nil
-	case AttemptTransportFailed, AttemptUncertain:
+	case AttemptUncertain:
 		return OperationUncertain, nil
+	case AttemptTransportFailed:
+		return "", ErrInvalidTransition
 	case AttemptStarted:
 		return "", ErrInvalidTransition
 	default:

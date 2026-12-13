@@ -20,6 +20,7 @@ type Config struct {
 	HTTPAddr            string
 	DatabaseURL         string
 	LogLevel            slog.Level
+	LogFormat           string
 	PepperDir           string
 	PepperActiveVersion uint16
 }
@@ -62,6 +63,14 @@ func Load() (Config, error) {
 	default:
 		return Config{}, errors.New("LOG_LEVEL must be DEBUG, INFO, WARN, or ERROR")
 	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LOG_FORMAT"))) {
+	case "", "json":
+		cfg.LogFormat = "json"
+	case "text":
+		cfg.LogFormat = "text"
+	default:
+		return Config{}, errors.New("LOG_FORMAT must be json or text")
+	}
 	cfg.PepperDir = os.Getenv("PEPPER_DIR")
 	if cfg.PepperDir == "" {
 		cfg.PepperDir = defaultPepperDir
@@ -77,6 +86,15 @@ func Load() (Config, error) {
 // parsePepperActiveVersion validates a decimal version without echoing the
 // configuration value in the returned error. Only ASCII digits are accepted: no
 // spaces, no signs and no leading zeros.
+// NewLogger builds the shared structured logger for all commands.
+func NewLogger(cfg Config) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: cfg.LogLevel}
+	if cfg.LogFormat == "text" {
+		return slog.New(slog.NewTextHandler(os.Stderr, opts))
+	}
+	return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+}
+
 func parsePepperActiveVersion(raw string) (uint16, error) {
 	invalid := errors.New("PEPPER_ACTIVE_VERSION must be a decimal integer between 1 and 32767")
 	if raw == "" {

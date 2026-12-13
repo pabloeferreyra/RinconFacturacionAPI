@@ -31,6 +31,7 @@ func validOperation() Operation {
 		RequestPayload:     json.RawMessage(`{"amount": 10.00}`),
 		CbteType:           1,
 		PosNumber:          1,
+		IssuerCUIT:         "20123456789",
 		IssueDate:          testDate,
 		State:              OperationPending,
 		FenceGeneration:    0,

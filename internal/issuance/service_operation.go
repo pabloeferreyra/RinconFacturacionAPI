@@ -19,6 +19,7 @@ type CreateOperationCommand struct {
 	ApplicationID      string
 	FiscalCredentialID string
 	ARCAEnvironment    ARCAEnvironment
+	IssuerCUIT         string
 	IdempotencyKey     string
 	RequestHash        []byte
 	RequestPayload     json.RawMessage
@@ -57,6 +58,7 @@ func (s *CreateOperationService) CreateOperation(ctx context.Context, command Cr
 		ApplicationID:      command.ApplicationID,
 		FiscalCredentialID: command.FiscalCredentialID,
 		ARCAEnvironment:    command.ARCAEnvironment,
+		IssuerCUIT:         command.IssuerCUIT,
 		IdempotencyKey:     command.IdempotencyKey,
 		RequestHash:        command.RequestHash,
 		RequestPayload:     command.RequestPayload,
@@ -85,6 +87,15 @@ func (s *CreateOperationService) CreateOperation(ctx context.Context, command Cr
 		}
 		if err := s.credentials.LockActiveForIssuance(ctx, tx, command.TenantID, command.FiscalCredentialID, command.ARCAEnvironment); err != nil {
 			return err
+		}
+		var tenantCUIT string
+		if err := tx.QueryRow(ctx, `SELECT t.cuit FROM tenant t
+			JOIN fiscal_credential c ON c.tenant_id = t.id
+			WHERE c.id = $1::uuid`, command.FiscalCredentialID).Scan(&tenantCUIT); err != nil {
+			return err
+		}
+		if tenantCUIT != command.IssuerCUIT {
+			return ErrInvalidFiscalCredential
 		}
 		if err := s.operations.Create(ctx, tx, operation); err != nil {
 			if errors.Is(err, ErrIdempotencyConflict) {

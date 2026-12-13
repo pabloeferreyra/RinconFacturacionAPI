@@ -107,9 +107,10 @@ func TestPostgresMKAuditMigration(t *testing.T) {
 		t.Helper()
 		var id int64
 		err := conn.QueryRow(ctx, `INSERT INTO dek_wrapper
-			(credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, state)
+			(credential_id, dek_version, mk_version, crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, salt, state)
 			VALUES ($1, $2, $3, $4, decode(repeat('00', 48), 'hex'),
-			decode(lpad(to_hex($5::integer), 24, '0'), 'hex'), 1, '\x01', 'archived') RETURNING id`,
+			decode(lpad(to_hex($5::integer), 24, '0'), 'hex'), 1, '\x01',
+			decode(repeat('05', 32), 'hex'), 'archived') RETURNING id`,
 			credential, dek, mk, environment, nonce).Scan(&id)
 		if err != nil {
 			t.Fatalf("create synthetic wrapper: %v", err)
@@ -155,7 +156,7 @@ func TestPostgresMKAuditMigration(t *testing.T) {
 		"mk_created", "mk_provisioned", "mk_activated", "mk_retirement_started", "mk_retired", "mk_destroyed",
 		"dek_generated", "dek_wrapped", "dek_rewrapped", "dek_rotated", "dek_quarantined", "dek_purged",
 		"worker_admitted", "worker_access_revoked", "lease_started", "lease_stalled", "lease_resolved",
-		"lease_manually_resolved", "worker_termination_evidence",
+		"lease_manually_resolved", "worker_termination_evidence", "invoice_authorized",
 	}
 	for i, eventType := range types {
 		exec(event(i+1, eventType))

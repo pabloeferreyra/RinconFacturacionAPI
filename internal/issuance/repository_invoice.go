@@ -59,6 +59,11 @@ func (r *InvoiceRepository) GetByFiscalIdentity(ctx context.Context, tx pgx.Tx, 
 		issuerCUIT, string(environment), posNumber, cbteType, cbteNumber))
 }
 
+// Create persists one authorized invoice. The caller must run it inside the
+// authorization transaction: it must already hold the operation row lock and
+// must have validated the processing lease, the fence and the arca_authorized
+// attempt. A database trigger verifies the attempt and the operation state, and
+// a deferred trigger verifies at commit that the operation became authorized.
 func (r *InvoiceRepository) Create(ctx context.Context, tx pgx.Tx, invoice Invoice) error {
 	_, err := tx.Exec(ctx, `INSERT INTO invoice
 		(id, operation_id, attempt_id, tenant_id, application_id,

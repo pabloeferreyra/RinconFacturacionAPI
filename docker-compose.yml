@@ -1,0 +1,46 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rincon-facturacion-api:local
+    command: ["/app/api"]
+    env_file:
+      - .env
+    ports:
+      - "${API_PORT:-8080}:8080"
+    volumes:
+      - "${PEPPER_HOST_DIR:-./secrets/pepper}:/run/secrets:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rincon-facturacion-api:local
+    command: ["/app/worker"]
+    env_file:
+      - .env
+    volumes:
+      - "${MK_SECRET_HOST_DIR:-./secrets/mk}:/run/secrets:ro"
+    restart: unless-stopped
+    stop_grace_period: 60s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rincon-facturacion-api:local
+    command: ["/app/migrate"]
+    env_file:
+      - .env
+    profiles:
+      - migrate
+    restart: "no"

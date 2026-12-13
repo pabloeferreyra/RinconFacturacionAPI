@@ -1,13 +1,14 @@
 package admin
 
 const (
-	PermRead               = "read"
-	PermManageApplications = "manage_applications"
-	PermManageAPIKeys      = "manage_api_keys"
-	PermManageTenants      = "manage_tenants"
-	PermManageOperators    = "manage_operators"
-	PermManageSessions     = "manage_sessions"
-	PermReadSecurityAudit  = "read_security_audit"
+	PermRead                = "read"
+	PermManageApplications  = "manage_applications"
+	PermManageAPIKeys       = "manage_api_keys"
+	PermManageTenants       = "manage_tenants"
+	PermManageOperators     = "manage_operators"
+	PermManageSessions      = "manage_sessions"
+	PermReadSecurityAudit   = "read_security_audit"
+	PermReconcileOperations = "reconcile_operations"
 )
 
 func HasPermission(role, permission string) bool {
@@ -16,7 +17,7 @@ func HasPermission(role, permission string) bool {
 		return true
 	case "operator":
 		switch permission {
-		case PermRead, PermManageApplications, PermManageAPIKeys:
+		case PermRead, PermManageApplications, PermManageAPIKeys, PermReconcileOperations:
 			return true
 		}
 	case "viewer":

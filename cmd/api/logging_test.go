@@ -136,7 +136,7 @@ func TestFatalLogging(t *testing.T) {
 				t.Fatalf("exit error = %v, want exit code 1", err)
 			}
 			logs := stderr.String()
-			if strings.Count(logs, "level=ERROR") != 1 || strings.Count(logs, `msg="service failed"`) != 1 ||
+			if strings.Count(logs, `"level":"ERROR"`) != 1 || strings.Count(logs, `"msg":"service failed"`) != 1 ||
 				!strings.Contains(logs, tt.context) || strings.Contains(logs, "secret") {
 				t.Errorf("unexpected fatal logs: %s", logs)
 			}

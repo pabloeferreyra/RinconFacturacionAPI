@@ -1,0 +1,16 @@
+.git
+.freebuff
+bootstrap.exe
+bin
+dist
+tmp
+*.tmp
+*.prof
+*.pprof
+coverage.*
+.env
+.env.*
+!.env.example
+secrets
+mk-secrets
+pepper
