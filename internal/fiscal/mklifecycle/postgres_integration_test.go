@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -226,6 +227,68 @@ func TestPostgresMKLifecycleActivation(t *testing.T) {
 		assertMKLifecycleCount(t, ctx, pool, testEnv, 1, 1)
 		assertMKAuditCount(t, ctx, pool, testEnv, 1, 2)
 	})
+}
+
+func TestPostgresMKLifecycleConcurrentActivation(t *testing.T) {
+	ctx, pool, cleanup := setupMKLifecycleIntegration(t)
+	defer cleanup()
+
+	if _, err := pool.Exec(ctx, `INSERT INTO operator(id, username, password_hash, role, state, disabled_at)
+		VALUES ('44444444-4444-4444-8444-444444444444', 'concurrent', 'hash', 'admin', 'active', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	keys := loadIntegrationKeys(t, 1)
+	request := Request{CryptoEnvironment: testEnv, MKVersion: 1, OperatorID: testOperatorID}
+
+	type outcome struct {
+		result Result
+		err    error
+	}
+	start := make(chan struct{})
+	outcomes := make(chan outcome, 2)
+	var ready sync.WaitGroup
+	ready.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			ready.Done()
+			<-start
+			result, err := New(pool, keys).Activate(ctx, request)
+			outcomes <- outcome{result: result, err: err}
+		}()
+	}
+	ready.Wait()
+	close(start)
+
+	createdCount := 0
+	for i := 0; i < 2; i++ {
+		out := <-outcomes
+		if out.err != nil {
+			t.Fatalf("concurrent activation failed: %v", out.err)
+		}
+		if out.result.State != "active" || out.result.CryptoEnvironment != testEnv || out.result.MKVersion != 1 {
+			t.Fatalf("result = %+v", out.result)
+		}
+		if out.result.Created {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("created results = %d, want 1", createdCount)
+	}
+	assertMKLifecycleCount(t, ctx, pool, testEnv, 1, 1)
+	assertMKAuditCount(t, ctx, pool, testEnv, 1, 2)
+
+	var events string
+	var distinctIDs int
+	if err := pool.QueryRow(ctx, `SELECT string_agg(event_type, ',' ORDER BY event_type),
+			count(DISTINCT id)
+		FROM mk_audit_event WHERE crypto_environment=$1 AND mk_version=$2`,
+		testEnv, 1).Scan(&events, &distinctIDs); err != nil {
+		t.Fatal(err)
+	}
+	if events != "mk_activated,mk_provisioned" || distinctIDs != 2 {
+		t.Fatalf("audit events = %s, distinct ids = %d", events, distinctIDs)
+	}
 }
 
 func assertMKLifecycleCount(t *testing.T, ctx context.Context, pool *pgxpool.Pool, environment string, version int64, want int) {

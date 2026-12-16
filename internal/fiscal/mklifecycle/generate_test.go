@@ -98,10 +98,66 @@ func TestGenerateFileRejectsInvalidDestinations(t *testing.T) {
 		{"run secrets file", "/run/secrets/rf-mk-production-v1"},
 	}
 	if runtime.GOOS != "windows" {
-		tests = append(tests, struct {
-			name string
-			path string
-		}{"world writable directory", filepath.Join(worldWritable, "rf-mk-production-v1")})
+		groupWritable := filepath.Join(dir, "group")
+		if err := os.Mkdir(groupWritable, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(groupWritable, 0o770)
+
+		symlinkTarget := filepath.Join(dir, "target")
+		if err := os.WriteFile(symlinkTarget, []byte("existing content must remain"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symlinkPath := filepath.Join(dir, "rf-mk-production-v1")
+		if err := os.Symlink(symlinkTarget, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+		danglingPath := filepath.Join(dir, "dangling")
+		if err := os.Symlink(filepath.Join(dir, "missing-target"), danglingPath); err != nil {
+			t.Fatal(err)
+		}
+
+		linkedDir := filepath.Join(dir, "linked")
+		if err := os.Symlink(groupWritable, linkedDir); err != nil {
+			t.Fatal(err)
+		}
+
+		tests = append(tests,
+			struct {
+				name string
+				path string
+			}{"world writable directory", filepath.Join(worldWritable, "rf-mk-production-v1")},
+			struct {
+				name string
+				path string
+			}{"group writable directory", filepath.Join(groupWritable, "rf-mk-production-v1")},
+			struct {
+				name string
+				path string
+			}{"symlinked destination directory", filepath.Join(linkedDir, "rf-mk-production-v1")},
+		)
+		t.Run("symlink destination is rejected", func(t *testing.T) {
+			err := GenerateFile(symlinkPath)
+			if !errors.Is(err, ErrDestinationExists) {
+				t.Fatalf("error = %v, want %v", err, ErrDestinationExists)
+			}
+			data, readErr := os.ReadFile(symlinkTarget)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(data) != "existing content must remain" {
+				t.Fatal("symlink target was modified")
+			}
+		})
+		t.Run("dangling symlink destination is rejected", func(t *testing.T) {
+			err := GenerateFile(danglingPath)
+			if !errors.Is(err, ErrDestinationExists) {
+				t.Fatalf("error = %v, want %v", err, ErrDestinationExists)
+			}
+			if _, statErr := os.Lstat(danglingPath); statErr != nil {
+				t.Fatalf("dangling symlink changed: %v", statErr)
+			}
+		})
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

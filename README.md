@@ -227,26 +227,66 @@ docker secret create rf-mk-production-v1 C:\ruta-temporal-protegida\rf-mk-produc
 ```
 
 Docker Swarm lo monta en `/run/secrets/rf-mk-production-v1` en solo lectura.
-Luego `cmd/mk-activate` carga la MK con el keyring existente y registra y activa
-la versión en `mk_lifecycle` junto con los eventos `mk_provisioned` y
-`mk_activated` en `mk_audit_event`, todo en una única transacción:
+Ese punto de montaje existe dentro del contenedor, no en el host. Por eso la
+activación no se ejecuta con `go run` en PowerShell: debe correr en un entorno
+Linux que tenga realmente montado el Docker Swarm Secret.
 
-```powershell
-$env:DATABASE_URL = 'postgres://app@db.example:5432/facturacion?sslmode=verify-full'
-$env:MK_SECRET_DIR = '/run/secrets'
-$env:CRYPTO_ENVIRONMENT = 'production'
-$env:MK_VERSIONS = '1'
-$env:PEPPER_ACTIVE_VERSION = '1'
-go run ./cmd/mk-activate `
-  -version 1 `
-  -operator-id 44444444-4444-4444-8444-444444444444
+`cmd/mk-activate` carga la MK con el keyring existente y registra y activa la
+versión en `mk_lifecycle` junto con los eventos `mk_provisioned` y
+`mk_activated` en `mk_audit_event`, todo en una única transacción. El
+procedimiento portable para Docker Swarm usa un servicio temporal con una imagen
+que contiene el binario `mk-activate`:
+
+```dockerfile
+FROM golang:1.26.12-alpine AS builder
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/mk-activate ./cmd/mk-activate
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates
+COPY --from=builder /out/mk-activate /app/mk-activate
+ENTRYPOINT ["/app/mk-activate"]
 ```
+
+Construí la imagen (por ejemplo, `docker build -f Dockerfile.mk-activate -t
+rf-mk-activate:local .`), creá el servicio temporal y eliminá el servicio al
+terminar:
+
+```bash
+docker service create \
+  --name rf-mk-activate-v1 \
+  --replicas 1 \
+  --restart-condition none \
+  --network <red-con-postgres> \
+  --secret rf-mk-production-v1 \
+  --env MK_SECRET_DIR=/run/secrets \
+  --env CRYPTO_ENVIRONMENT=production \
+  --env MK_VERSIONS=1 \
+  --env PEPPER_ACTIVE_VERSION=1 \
+  --env DATABASE_URL='postgres://app@db.example:5432/facturacion?sslmode=verify-full' \
+  rf-mk-activate:local \
+  -version 1 \
+  -operator-id 44444444-4444-4444-8444-444444444444
+docker service ps rf-mk-activate-v1 --no-trunc
+docker service logs rf-mk-activate-v1
+docker service rm rf-mk-activate-v1
+```
+
+El servicio monta `rf-mk-production-v1` como secreto externo, usa
+`MK_SECRET_DIR=/run/secrets`, `CRYPTO_ENVIRONMENT=production` y `MK_VERSIONS=1`,
+tiene acceso a PostgreSQL con TLS verificado, ejecuta el comando una sola vez y
+termina. Si la CA de PostgreSQL es privada, suministrala como otro secreto y
+agregá `sslrootcert` a `DATABASE_URL`.
 
 La activación es idempotente solo si la versión ya está en `active`. Si existe
 en otro estado, falla sin modificarla. El material de la MK nunca se imprime ni
-se guarda en PostgreSQL. Procedimiento completo, montaje en Swarm, verificación
-de `mk_lifecycle`, precauciones con el archivo temporal y tratamiento de fallas
-en `docs/operacion/aprovisionamiento-mk.md`.
+se guarda en PostgreSQL. La generación rechaza directorios con escritura para
+grupo u otros en Unix, resuelve la ruta real del directorio y no sigue enlaces
+simbólicos en el destino; en Windows, `Chmod(0600)` no garantiza por sí solo una
+ACL restrictiva. Procedimiento completo, servicio temporal, verificación de
+`mk_lifecycle`, precauciones con el archivo temporal y tratamiento de fallas en
+`docs/operacion/aprovisionamiento-mk.md`.
 
 ## Sincronización de numeración fiscal
 

@@ -51,22 +51,41 @@ func generateFile(path string, random io.Reader) error {
 		return fmt.Errorf("%w: /run/secrets is reserved for Docker Swarm Secrets", ErrInvalidDestination)
 	}
 
-	if info, err := os.Stat(absolute); err == nil {
-		if info.IsDir() {
-			return fmt.Errorf("%w: destination is a directory", ErrInvalidDestination)
-		}
-		return fmt.Errorf("%w: %s", ErrDestinationExists, absolute)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("inspect MK destination: %w", err)
-	}
-
 	directory := filepath.Dir(absolute)
 	directoryInfo, err := os.Stat(directory)
 	if err != nil || !directoryInfo.IsDir() {
 		return fmt.Errorf("%w: destination directory does not exist", ErrInvalidDestination)
 	}
-	if runtime.GOOS != "windows" && directoryInfo.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("%w: destination directory is world-writable", ErrInvalidDestination)
+	// Resolve the destination directory to its canonical path. This prevents
+	// a symlinked directory from bypassing the /run/secrets restriction and
+	// pins the write to the directory that was validated.
+	resolvedDirectory, err := filepath.EvalSymlinks(directory)
+	if err != nil {
+		return fmt.Errorf("%w: cannot resolve destination directory", ErrInvalidDestination)
+	}
+	directoryInfo, err = os.Stat(resolvedDirectory)
+	if err != nil || !directoryInfo.IsDir() {
+		return fmt.Errorf("%w: destination directory does not exist", ErrInvalidDestination)
+	}
+	canonical := filepath.Join(resolvedDirectory, filepath.Base(absolute))
+	if isRunSecretsPath(canonical) {
+		return fmt.Errorf("%w: /run/secrets is reserved for Docker Swarm Secrets", ErrInvalidDestination)
+	}
+
+	if info, err := os.Lstat(canonical); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: destination is a symbolic link", ErrDestinationExists)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%w: destination is a directory", ErrInvalidDestination)
+		}
+		return fmt.Errorf("%w: %s", ErrDestinationExists, canonical)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("inspect MK destination: %w", err)
+	}
+
+	if runtime.GOOS != "windows" && directoryInfo.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%w: destination directory is group- or world-writable", ErrInvalidDestination)
 	}
 
 	key := make([]byte, keyring.KeySize)
@@ -85,12 +104,15 @@ func generateFile(path string, random io.Reader) error {
 		return fmt.Errorf("%w: random output is invalid", ErrRandomSourceFailure)
 	}
 	encoded := make([]byte, hex.EncodedLen(len(key)))
+	defer keyring.Zero(encoded)
 	hex.Encode(encoded, key)
 
-	file, err := os.OpenFile(absolute, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// O_EXCL never follows a final symlink and never overwrites an existing
+	// file, even if another process creates the destination concurrently.
+	file, err := os.OpenFile(canonical, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%w: %s", ErrDestinationExists, absolute)
+			return fmt.Errorf("%w: %s", ErrDestinationExists, canonical)
 		}
 		return fmt.Errorf("create MK file: %w", err)
 	}
@@ -101,7 +123,7 @@ func generateFile(path string, random io.Reader) error {
 			_ = file.Close()
 		}
 		if !success {
-			_ = os.Remove(absolute)
+			_ = os.Remove(canonical)
 		}
 	}()
 	if err := file.Chmod(0o600); err != nil {
