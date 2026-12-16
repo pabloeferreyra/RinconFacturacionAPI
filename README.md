@@ -209,6 +209,45 @@ No ejecutes una migración fallida de nuevo ni marques una versión como limpia
 sin determinar qué sentencias llegaron a aplicarse. En producción, este comando
 debe ejecutarse como una única tarea controlada antes del despliegue de la API;
 la configuración de Docker o Dokploy se definirá en una etapa posterior.
+## Aprovisionamiento inicial de Master Keys (MK)
+
+`cmd/mk-generate` genera una MK de 256 bits con `crypto/rand` y la escribe como
+64 caracteres hexadecimales en minúsculas en un archivo `0600` fuera de
+`/run/secrets`. Rechaza sobrescribir archivos y destinos inválidos. No ejecuta
+Docker ni imprime el material:
+
+```powershell
+go run ./cmd/mk-generate -file C:\ruta-temporal-protegida\rf-mk-production-v1
+```
+
+El operador crea el Docker Swarm Secret con el archivo generado:
+
+```powershell
+docker secret create rf-mk-production-v1 C:\ruta-temporal-protegida\rf-mk-production-v1
+```
+
+Docker Swarm lo monta en `/run/secrets/rf-mk-production-v1` en solo lectura.
+Luego `cmd/mk-activate` carga la MK con el keyring existente y registra y activa
+la versión en `mk_lifecycle` junto con los eventos `mk_provisioned` y
+`mk_activated` en `mk_audit_event`, todo en una única transacción:
+
+```powershell
+$env:DATABASE_URL = 'postgres://app@db.example:5432/facturacion?sslmode=verify-full'
+$env:MK_SECRET_DIR = '/run/secrets'
+$env:CRYPTO_ENVIRONMENT = 'production'
+$env:MK_VERSIONS = '1'
+$env:PEPPER_ACTIVE_VERSION = '1'
+go run ./cmd/mk-activate `
+  -version 1 `
+  -operator-id 44444444-4444-4444-8444-444444444444
+```
+
+La activación es idempotente solo si la versión ya está en `active`. Si existe
+en otro estado, falla sin modificarla. El material de la MK nunca se imprime ni
+se guarda en PostgreSQL. Procedimiento completo, montaje en Swarm, verificación
+de `mk_lifecycle`, precauciones con el archivo temporal y tratamiento de fallas
+en `docs/operacion/aprovisionamiento-mk.md`.
+
 ## Sincronización de numeración fiscal
 
 `cmd/sync-numbering` prepara explícitamente la numeración de un punto de venta
