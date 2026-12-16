@@ -226,6 +226,7 @@ $env:PEPPER_ACTIVE_VERSION = '1'
 go run ./cmd/sync-numbering `
   -tenant-id 11111111-1111-4111-8111-111111111111 `
   -credential-id 3f2b9c1e-4a5d-4e8f-9b6a-0c1d2e3f4a5b `
+  -operator-id 44444444-4444-4444-8444-444444444444 `
   -arca-environment sandbox `
   -pos-number 1 `
   -cbte-type 1
@@ -235,6 +236,8 @@ Argumentos obligatorios:
 
 - `-tenant-id`: identificador del tenant.
 - `-credential-id`: identificador de la credencial fiscal persistida.
+- `-operator-id`: operador activo que autoriza el acceso administrativo y queda
+  en la auditoría.
 - `-arca-environment`: `sandbox` o `production`.
 - `-pos-number`: punto de venta.
 - `-cbte-type`: tipo de comprobante.
@@ -243,9 +246,13 @@ Variables de entorno necesarias: `DATABASE_URL`, `MK_SECRET_DIR`,
 `CRYPTO_ENVIRONMENT`, `MK_VERSIONS`, `PEPPER_ACTIVE_VERSION` y las variables
 usuales de configuración TLS de PostgreSQL.
 
-El comando verifica que la credencial corresponda al tenant y ambiente indicados,
-obtiene el ticket WSAA usando la custodia existente y consulta
-`FECompUltimoAutorizado`. Si la secuencia no existe, la inicializa con el número
+El comando usa el guard administrativo, no el guard de emisión. Verifica operador
+activo, tenant activo, credencial activa y versión actual, CUIT, ambiente ARCA,
+ambiente criptográfico, MK activa, DEK, versión y envoltura. Registra el evento
+`fiscal_credential_accessed` en `api_audit_event` dentro de la misma transacción
+que mantiene los bloqueos del desbloqueo y vuelve a validar la
+autorización antes de firmar el ticket WSAA. Después obtiene el ticket usando la
+custodia existente y consulta `FECompUltimoAutorizado`. Si la secuencia no existe, la inicializa con el número
 informado por ARCA. Si ya existe, la sincroniza. Imprime el número informado por
 ARCA, el anterior autorizado, el resultante y si se actualizó.
 
@@ -255,6 +262,43 @@ sobrescribe información local; se requiere intervención operativa.
 
 Cada combinación de CUIT, ambiente ARCA, punto de venta y tipo de comprobante
 debe prepararse antes de emitir comprobantes.
+
+## Importación inicial de credenciales ARCA
+
+`cmd/import-credential` importa el archivo `credential.json` generado localmente.
+Valida el certificado y la clave con el importador existente, cifra la credencial
+con una DEK nueva y la MK activa, y la persiste en PostgreSQL. No consulta ARCA,
+no emite comprobantes y no imprime el contenido del archivo.
+
+Requisitos: migraciones aplicadas, tenant activo, operador activo, una MK activa
+para el ambiente criptográfico y ejecución dentro del entorno autorizado para
+acceder a la MK. La API HTTP no debe cargar ni recibir la MK.
+
+```powershell
+$env:DATABASE_URL = 'postgres://app@db.example:5432/facturacion?sslmode=verify-full'
+$env:MK_SECRET_DIR = 'C:\ruta\secretos'
+$env:CRYPTO_ENVIRONMENT = 'production'
+$env:MK_VERSIONS = '1'
+$env:PEPPER_ACTIVE_VERSION = '1'
+go run ./cmd/import-credential `
+  -tenant-id 11111111-1111-4111-8111-111111111111 `
+  -operator-id 44444444-4444-4444-8444-444444444444 `
+  -arca-environment homologacion `
+  -file C:\ruta\credential.json
+```
+
+Parámetros obligatorios: `-tenant-id`, `-operator-id`, `-arca-environment` y
+`-file`. `-arca-environment` acepta `homologacion` o `produccion`; también se
+aceptan `sandbox` y `production`. `-cuit` es opcional y, si se omite, se usa el
+CUIT del tenant.
+
+El comando rechaza credenciales duplicadas para el mismo tenant y ambiente ARCA,
+no sobrescribe datos y registra el evento `fiscal_credential_imported` en
+`api_audit_event` dentro de la misma transacción. La credencial, la DEK, la
+versión y la envoltura se confirman o se revierten juntas.
+
+Procedimiento completo y consultas de verificación en
+`docs/operacion/importacion-credenciales.md`.
 
 ## Despliegue con Docker y Dokploy
 

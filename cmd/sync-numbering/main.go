@@ -28,6 +28,7 @@ type options struct {
 	tenantID        string
 	credentialID    string
 	arcaEnvironment string
+	operatorID      string
 	posNumber       int
 	cbteType        int
 }
@@ -38,6 +39,7 @@ func parseOptions(args []string) (options, error) {
 	tenantID := fs.String("tenant-id", "", "tenant identifier")
 	credentialID := fs.String("credential-id", "", "fiscal credential identifier")
 	environment := fs.String("arca-environment", "", "ARCA environment: sandbox or production")
+	operatorID := fs.String("operator-id", "", "operator identifier for the administrative access audit")
 	posNumber := fs.Int("pos-number", 0, "point of sale number")
 	cbteType := fs.Int("cbte-type", 0, "comprobante type")
 	if err := fs.Parse(args); err != nil {
@@ -47,6 +49,7 @@ func parseOptions(args []string) (options, error) {
 		tenantID:        strings.TrimSpace(*tenantID),
 		credentialID:    strings.TrimSpace(*credentialID),
 		arcaEnvironment: strings.TrimSpace(*environment),
+		operatorID:      strings.TrimSpace(*operatorID),
 		posNumber:       *posNumber,
 		cbteType:        *cbteType,
 	}
@@ -63,6 +66,9 @@ func validateOptions(opts options) error {
 	if _, err := keyring.ParseUUID(opts.credentialID); err != nil {
 		return fmt.Errorf("invalid credential id: %w", err)
 	}
+	if _, err := keyring.ParseUUID(opts.operatorID); err != nil {
+		return fmt.Errorf("invalid operator id")
+	}
 	env := wsaa.ARCAEnvironment(opts.arcaEnvironment)
 	if !env.Valid() {
 		return fmt.Errorf("invalid ARCA environment")
@@ -77,6 +83,7 @@ func validateOptions(opts options) error {
 }
 
 type credentialDetails struct {
+	credentialID      string
 	tenantID          string
 	issuerCUIT        string
 	arcaEnvironment   wsaa.ARCAEnvironment
@@ -150,29 +157,26 @@ func run(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("create number synchronization service: %w", err)
 	}
 
-	mkTx, err := lockActiveMK(ctx, db, details.cryptoEnvironment, details.mkVersion)
-	if err != nil {
-		return fmt.Errorf("lock master key: %w", err)
-	}
-	material, err := unlockSvc.UnlockCredential(ctx, unlock.CredentialUnlockRequest{
+	unlockReq := unlock.CredentialUnlockRequest{
+		OperatorID:        opts.operatorID,
 		TenantID:          details.tenantID,
 		CredentialID:      opts.credentialID,
 		IssuerCUIT:        details.issuerCUIT,
+		ARCAEnvironment:   env,
 		CryptoEnvironment: details.cryptoEnvironment,
 		CredentialVersion: details.credentialVersion,
 		DEKVersion:        details.dekVersion,
 		MKVersion:         details.mkVersion,
-	})
-	if err != nil {
-		_ = mkTx.Rollback(ctx)
-		return fmt.Errorf("unlock fiscal credential: %w", err)
 	}
-	if err := mkTx.Commit(ctx); err != nil {
-		material.Destroy()
-		return fmt.Errorf("commit master key lock: %w", err)
+	material, err := unlockSvc.UnlockCredential(ctx, unlockReq)
+	if err != nil {
+		return fmt.Errorf("unlock fiscal credential: %w", err)
 	}
 	defer material.Destroy()
 
+	if err := unlockSvc.ReauthorizeAdministrative(ctx, unlockReq); err != nil {
+		return fmt.Errorf("reauthorize administrative access: %w", err)
+	}
 	ticket, err := wsaaSvc.Ticket(ctx, wsaa.Request{
 		TenantID:          details.tenantID,
 		CredentialID:      opts.credentialID,
@@ -180,7 +184,9 @@ func run(args []string, logger *slog.Logger) error {
 		ARCAEnvironment:   env,
 		CryptoEnvironment: details.cryptoEnvironment,
 		Material:          material,
-		Reauthorize:       func(context.Context) error { return nil },
+		Reauthorize: func(ctx context.Context) error {
+			return unlockSvc.ReauthorizeAdministrative(ctx, unlockReq)
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("obtain WSAA ticket: %w", err)
@@ -246,7 +252,7 @@ func run(args []string, logger *slog.Logger) error {
 }
 
 func verifyCredential(ctx context.Context, db *pgxpool.Pool, tenantID, credentialID string, env wsaa.ARCAEnvironment) (credentialDetails, error) {
-	var details credentialDetails
+	details := credentialDetails{credentialID: credentialID}
 	var state string
 	var currentVersion *int64
 	err := db.QueryRow(ctx, `SELECT c.tenant_id::text, t.cuit, c.arca_environment, c.crypto_environment, c.state, c.current_version

@@ -25,6 +25,7 @@ import (
 type unlockIntegration struct {
 	ctx      context.Context
 	pool     *pgxpool.Pool
+	schema   string
 	provider *keyring.Provider
 	fixture  testFixture
 }
@@ -109,6 +110,8 @@ func setupUnlockIntegration(t *testing.T) unlockIntegration {
 		}
 	}
 	mustExec(`INSERT INTO tenant (id, cuit) VALUES ($1::uuid, '20123456789')`, testTenant)
+	mustExec(`INSERT INTO operator (id, username, password_hash, role, state)
+		VALUES ($1::uuid, 'sync-operator', 'hash', 'admin', 'active')`, testOperator)
 	mustExec(`INSERT INTO application (id, tenant_id, name, state)
 		VALUES ('77777777-7777-4777-8777-777777777777', $1::uuid, 'app', 'active')`, testTenant)
 	mustExec(`INSERT INTO fiscal_credential
@@ -162,7 +165,7 @@ func setupUnlockIntegration(t *testing.T) unlockIntegration {
 		VALUES ($1::uuid, $2::uuid, 1, 'issuance', 'started', $3::uuid, 1)`,
 		testAttempt, testOperation, testLease)
 
-	return unlockIntegration{ctx: ctx, pool: pool, provider: provider, fixture: f}
+	return unlockIntegration{ctx: ctx, pool: pool, schema: schema, provider: provider, fixture: f}
 }
 
 func TestPostgresUnlockLifecycle(t *testing.T) {

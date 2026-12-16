@@ -13,17 +13,19 @@ import (
 var cryptoRandRead = rand.Read
 
 type AuditEvent struct {
-	EventType         string
-	OccurredAt        time.Time
-	ActorType         string
-	ActorID           string
-	TenantID          *string
-	ApplicationID     *string
-	APIKeyID          *string
-	Result            string
-	ReasonCode        *string
-	AttemptedKeyID    *string
-	AttemptedTenantID *string
+	EventType          string
+	OccurredAt         time.Time
+	ActorType          string
+	ActorID            string
+	TenantID           *string
+	ApplicationID      *string
+	APIKeyID           *string
+	FiscalCredentialID *string
+	ARCAEnvironment    *string
+	Result             string
+	ReasonCode         *string
+	AttemptedKeyID     *string
+	AttemptedTenantID  *string
 }
 
 type AuditRepository struct{}
@@ -39,10 +41,11 @@ func (r *AuditRepository) Insert(ctx context.Context, tx pgx.Tx, event AuditEven
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO api_audit_event
 		(id, event_type, occurred_at, actor_type, actor_id, tenant_id, application_id, api_key_id,
-		 result, reason_code, attempted_key_id, attempted_tenant_id)
-		VALUES ($1::uuid, $2, $3, $4, $5::uuid, $6::uuid, $7::uuid, $8::uuid, $9, $10, $11::uuid, $12::uuid)`,
+		 fiscal_credential_id, arca_environment, result, reason_code, attempted_key_id, attempted_tenant_id)
+		VALUES ($1::uuid, $2, $3, $4, $5::uuid, $6::uuid, $7::uuid, $8::uuid, $9::uuid, $10, $11, $12, $13::uuid, $14::uuid)`,
 		eventID, event.EventType, event.OccurredAt, event.ActorType, event.ActorID,
 		ptrOrNil(event.TenantID), ptrOrNil(event.ApplicationID), ptrOrNil(event.APIKeyID),
+		ptrOrNil(event.FiscalCredentialID), ptrOrNil(event.ARCAEnvironment),
 		event.Result, ptrOrNil(event.ReasonCode), ptrOrNil(event.AttemptedKeyID), ptrOrNil(event.AttemptedTenantID),
 	)
 	if err != nil {

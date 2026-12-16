@@ -29,6 +29,7 @@ const (
 	testEpoch       = "66666666-6666-4666-8666-666666666666"
 	testEnvironment = "prod"
 	testIssuer      = "20123456789"
+	testOperator    = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 )
 
 type fakeGuard struct {

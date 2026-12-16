@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pabloeferreyra/RinconFacturacionAPI/internal/fiscal/keyring"
 )
@@ -66,22 +67,36 @@ type Wrapper struct {
 	State             string
 }
 
+// queryer is the subset of pgxpool.Pool and pgx.Tx used by the repository.
+// The transactional constructor lets a caller keep the credential reads and
+// quarantines inside an already open transaction.
+type queryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
 type Repository struct {
-	pool *pgxpool.Pool
+	db queryer
 }
 
 func New(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool}
+	return &Repository{db: pool}
+}
+
+// NewTx returns a repository bound to one transaction. Every method runs on the
+// transaction connection; no extra pool connection is acquired.
+func NewTx(tx pgx.Tx) *Repository {
+	return &Repository{db: tx}
 }
 
 // ReadContent reads the admitted version by its exact identity. It never uses
 // fiscal_credential.current_version and never filters by fiscal_credential.state.
 func (r *Repository) ReadContent(ctx context.Context, key ContentKey) (Content, error) {
-	if r == nil || r.pool == nil {
+	if r == nil || r.db == nil {
 		return Content{}, ErrCredentialUnavailable
 	}
 	var content Content
-	err := r.pool.QueryRow(ctx, `SELECT cv.credential_id::text, cv.version, cv.dek_version,
+	err := r.db.QueryRow(ctx, `SELECT cv.credential_id::text, cv.version, cv.dek_version,
 		cv.ciphertext, cv.nonce, cv.ctx_schema, cv.ctx_bytes, cv.state,
 		c.tenant_id::text, c.crypto_environment, dk.crypto_environment
 		FROM credential_version cv
@@ -135,11 +150,11 @@ func validateContent(key ContentKey, content Content) error {
 // ReadWrapper reads exactly one wrapper by credential, DEK, MK and environment.
 // It does not search for an alternative state or an alternative MK.
 func (r *Repository) ReadWrapper(ctx context.Context, key WrapperKey) (Wrapper, error) {
-	if r == nil || r.pool == nil {
+	if r == nil || r.db == nil {
 		return Wrapper{}, ErrWrapperUnavailable
 	}
 	var wrapper Wrapper
-	err := r.pool.QueryRow(ctx, `SELECT id, credential_id::text, dek_version, mk_version,
+	err := r.db.QueryRow(ctx, `SELECT id, credential_id::text, dek_version, mk_version,
 		crypto_environment, wrapped_dek, nonce, ctx_schema, ctx_bytes, salt, state
 		FROM dek_wrapper
 		WHERE credential_id = $1::uuid AND dek_version = $2
@@ -181,11 +196,11 @@ func (r *Repository) ReadWrapper(ctx context.Context, key WrapperKey) (Wrapper, 
 // WrapperState reads the current state of the exact wrapper. It is used again
 // before delivering plaintext.
 func (r *Repository) WrapperState(ctx context.Context, key WrapperKey) (string, error) {
-	if r == nil || r.pool == nil {
+	if r == nil || r.db == nil {
 		return "", ErrWrapperUnavailable
 	}
 	var state string
-	err := r.pool.QueryRow(ctx, `SELECT state FROM dek_wrapper
+	err := r.db.QueryRow(ctx, `SELECT state FROM dek_wrapper
 		WHERE credential_id = $1::uuid AND dek_version = $2
 		  AND mk_version = $3 AND crypto_environment = $4`,
 		key.CredentialID, key.DEKVersion, key.MKVersion, key.CryptoEnvironment).Scan(&state)
@@ -201,11 +216,11 @@ func (r *Repository) WrapperState(ctx context.Context, key WrapperKey) (string, 
 // ContentState reads the current state of the exact credential version again
 // before plaintext is delivered.
 func (r *Repository) ContentState(ctx context.Context, key ContentKey) (string, error) {
-	if r == nil || r.pool == nil {
+	if r == nil || r.db == nil {
 		return "", ErrCredentialUnavailable
 	}
 	var state string
-	err := r.pool.QueryRow(ctx, `SELECT cv.state FROM credential_version cv
+	err := r.db.QueryRow(ctx, `SELECT cv.state FROM credential_version cv
 		JOIN fiscal_credential c ON c.id = cv.credential_id
 		WHERE cv.credential_id = $1::uuid AND cv.version = $2
 		  AND c.crypto_environment = $3`,
@@ -221,10 +236,10 @@ func (r *Repository) ContentState(ctx context.Context, key ContentKey) (string, 
 
 // QuarantineVersion marks the admitted credential version as quarantined.
 func (r *Repository) QuarantineVersion(ctx context.Context, credentialID string, version int64) error {
-	if r == nil || r.pool == nil {
+	if r == nil || r.db == nil {
 		return ErrQuarantineFailed
 	}
-	_, err := r.pool.Exec(ctx, `UPDATE credential_version
+	_, err := r.db.Exec(ctx, `UPDATE credential_version
 		SET state = 'quarantined', state_changed_at = clock_timestamp()
 		WHERE credential_id = $1::uuid AND version = $2 AND state = 'available'`,
 		credentialID, version)
@@ -237,10 +252,10 @@ func (r *Repository) QuarantineVersion(ctx context.Context, credentialID string,
 // QuarantineWrapper marks the exact wrapper as quarantined. Purged wrappers are
 // never restored or changed.
 func (r *Repository) QuarantineWrapper(ctx context.Context, wrapperID int64) error {
-	if r == nil || r.pool == nil {
+	if r == nil || r.db == nil {
 		return ErrQuarantineFailed
 	}
-	_, err := r.pool.Exec(ctx, `UPDATE dek_wrapper
+	_, err := r.db.Exec(ctx, `UPDATE dek_wrapper
 		SET state = 'quarantined', updated_at = clock_timestamp()
 		WHERE id = $1 AND state IN ('active', 'superseded', 'archived')`, wrapperID)
 	if err != nil {
